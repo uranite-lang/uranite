@@ -72,6 +72,7 @@ namespace uranite::ir::hir {
 		FloatLiteral,
 		BooleanLiteral,
 		StringLiteral,
+		RegexLiteral,
 		CharLiteral,
 		NoneLiteral,
 		Identifier,
@@ -90,6 +91,7 @@ namespace uranite::ir::hir {
 		MoveTransfer,
 		AddressOf,
 		Lambda,
+		MethodReference,
 		Await,
 		Yield,
 		MatchExpression,
@@ -101,7 +103,8 @@ namespace uranite::ir::hir {
 		RangeExpression,
 		Comprehension,
 		MapLiteral,
-		SetLiteral
+		SetLiteral,
+		BoxUnion
 	
 	};
 	
@@ -556,6 +559,24 @@ namespace uranite::ir::hir {
 	
 	};
 	
+	/** @brief Regex literal expression carrying pattern and flags separately. */
+	struct HIRRegexLiteral : HIRNode {
+		
+		std::string patternValue;
+		std::string flagsValue;
+		
+		HIRRegexLiteral(
+			const std::string& patternValue,
+			const std::string& flagsValue,
+			semantic::TypeSharedPointer resolvedType,
+			const lookup::SourceSharedPointer& sourceLocation
+		) : HIRNode( HIRNodeKind::RegexLiteral, std::move( resolvedType ), sourceLocation ),
+			patternValue( patternValue ),
+			flagsValue( flagsValue ) {
+		}
+		
+	};
+	
 	/** @brief Char literal expression. */
 	struct HIRCharLiteral : HIRNode {
 		
@@ -775,6 +796,29 @@ namespace uranite::ir::hir {
 	
 	};
 	
+	/** @brief Boxes a concrete value into a Union<...> runtime representation. */
+	struct HIRBoxUnion : HIRNode {
+		
+		HIRNodeSharedPointer sourceExpression;
+		semantic::TypeSharedPointer sourceType;
+		semantic::TypeSharedPointer targetUnionType;
+		int32_t variantIndex;
+		
+		HIRBoxUnion(
+			HIRNodeSharedPointer sourceExpression,
+			semantic::TypeSharedPointer sourceType,
+			semantic::TypeSharedPointer targetUnionType,
+			int32_t variantIndex,
+			const lookup::SourceSharedPointer& sourceLocation
+		) : HIRNode( HIRNodeKind::BoxUnion, targetUnionType, sourceLocation ),
+			sourceExpression( std::move( sourceExpression ) ),
+			sourceType( std::move( sourceType ) ),
+			targetUnionType( std::move( targetUnionType ) ),
+			variantIndex( variantIndex ) {
+		}
+	
+	};
+	
 	/** @brief Take reference (&x) expression. */
 	struct HIRReference : HIRNode {
 		
@@ -847,6 +891,47 @@ namespace uranite::ir::hir {
 			semantic::TypeSharedPointer resolvedType,
 			const lookup::SourceSharedPointer& sourceLocation
 		) : HIRNode( HIRNodeKind::Lambda, std::move( resolvedType ), sourceLocation ) {
+		}
+	
+	};
+	
+	/**
+	 * @brief First-class method reference expression.
+	 *
+	 * Represents taking a method as a Callable value (static or bound instance).
+	 * The receiver is evaluated once at construction time for bound instance refs.
+	 */
+	struct HIRMethodReference : HIRNode {
+		
+		/** @brief Receiver object for bound instance method references; null for static refs. */
+		HIRNodeSharedPointer receiverExpression;
+		
+		/** @brief Qualified owner type name. */
+		std::string ownerQualifiedName;
+		
+		/** @brief Method name. */
+		std::string methodName;
+		
+		/** @brief True when referencing a static method. */
+		bool isStaticReference = false;
+		
+		/** @brief Semantic signature of the selected overload; null when unresolved. */
+		semantic::TypeSharedPointer methodSignature;
+		
+		HIRMethodReference(
+			HIRNodeSharedPointer receiverExpression,
+			std::string ownerQualifiedName,
+			std::string methodName,
+			bool isStaticReference,
+			semantic::TypeSharedPointer methodSignature,
+			semantic::TypeSharedPointer resolvedType,
+			const lookup::SourceSharedPointer& sourceLocation
+		) : HIRNode( HIRNodeKind::MethodReference, std::move( resolvedType ), sourceLocation ),
+			receiverExpression( std::move( receiverExpression ) ),
+			ownerQualifiedName( std::move( ownerQualifiedName ) ),
+			methodName( std::move( methodName ) ),
+			isStaticReference( isStaticReference ),
+			methodSignature( std::move( methodSignature ) ) {
 		}
 	
 	};

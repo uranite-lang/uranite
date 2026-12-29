@@ -449,22 +449,16 @@ namespace uranite::ast {
 			/** @brief The type of the elements contained within the array. */
 			TypeNodeSharedPointer elementType;
 			
-			/** @brief The expression defining the array size; nullptr indicates a dynamic array. */
-			ExpressionSharedPointer size;
-			
 			/**
-			 * @brief Constructs an ArrayTypeNode.
+			 * @brief Constructs a dynamic ArrayTypeNode.
 			 * @param element The type of the array elements.
-			 * @param size The size expression of the array.
 			 * @param source Shared pointer to the source location information.
 			 */
 			ArrayTypeNode(
 				TypeNodeSharedPointer element,
-				ExpressionSharedPointer size,
 				const lookup::SourceSharedPointer& source
 			) : TypeNode( Node::Kind::ArrayType, source ),
-				elementType( std::move( element ) ),
-				size( std::move( size ) ) {
+				elementType( std::move( element ) ) {
 			}
 			
 		};
@@ -507,6 +501,9 @@ namespace uranite::ast {
 			
 			/** @brief Type of the value returned by the function. */
 			TypeNodeSharedPointer returnType;
+			
+			/** @brief True when this is a raw C-ABI function pointer (`extern function(...)`). */
+			bool isExtern = false;
 			
 			/**
 			 * @brief Constructs a FunctionTypeNode.
@@ -1628,6 +1625,18 @@ namespace uranite::ast {
 			/** @brief Resolved symbol of the accessed member, if any. */
 			semantic::SymbolSharedPointer resolvedMemberSymbol;
 			
+			/** @brief Compile-time metadata value for builtin metadata fields, if this access resolves to one. */
+			std::optional<std::string> builtinMetadataValue;
+
+			/** @brief Whether this member access resolves to a first-class method reference. */
+			bool isMethodReference = false;
+
+			/** @brief Whether the referenced method is static. */
+			bool methodReferenceIsStatic = false;
+
+			/** @brief Qualified owner name of the referenced method. */
+			std::string methodReferenceOwnerQualifiedName;
+			
 			/**
 			 * @brief Constructs a MemberAccessExpression.
 			 * @param object The instance being accessed.
@@ -1645,6 +1654,28 @@ namespace uranite::ast {
 				memberSource( memberSource ? memberSource : source ),
 				object( std::move( object ) ),
 				resolvedMemberSymbol( nullptr ) {
+			}
+			
+			/**
+			 * @brief Constructs a MemberAccessExpression with an optional builtin metadata value.
+			 * @param object The instance being accessed.
+			 * @param member The name of the field or member.
+			 * @param source The source code location information.
+			 * @param memberSource The source location of the member identifier.
+			 * @param builtinMetadataValue The compile-time metadata string, if the member is a builtin metadata field.
+			 */
+			MemberAccessExpression(
+				ExpressionSharedPointer object,
+				const std::string& member,
+				const lookup::SourceSharedPointer& source,
+				const lookup::SourceSharedPointer& memberSource,
+				const std::optional<std::string>& builtinMetadataValue
+			) : Expression( Node::Kind::MemberAccessExpression, source ),
+				member( member ),
+				memberSource( memberSource ? memberSource : source ),
+				object( std::move( object ) ),
+				resolvedMemberSymbol( nullptr ),
+				builtinMetadataValue( builtinMetadataValue ) {
 			}
 			
 		};
@@ -1766,11 +1797,19 @@ namespace uranite::ast {
 		 */
 		struct RegexLiteralExpression : Expression {
 			std::string pattern;
+			std::string flags;
+			RegexLiteralExpression(
+				const std::string& pattern,
+				const std::string& flags,
+				const lookup::SourceSharedPointer& source
+			) : Expression( Node::Kind::RegexLiteral, source ),
+				pattern( pattern ),
+				flags( flags ) {
+			}
 			RegexLiteralExpression(
 				const std::string& pattern,
 				const lookup::SourceSharedPointer& source
-			) : Expression( Node::Kind::RegexLiteral, source ),
-				pattern( pattern ) {
+			) : RegexLiteralExpression( pattern, "", source ) {
 			}
 		};
 		

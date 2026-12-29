@@ -1,0 +1,47 @@
+
+#
+# @author hxAri (hxari)
+# @create 2026-12-03 00:00
+# @update 2026-12-04 00:20
+# @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/time/errors.urn
+#
+# Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
+# Uranite License under GNU General Public License v3
+#
+# Time and datetime error types.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+
+package uranite.time.errors
+
+from uranite.errors.error import Error
+
+public class DateTimeError extends Error:
+
+	""" Base error for date and time operations """
+
+public class DateParseError extends DateTimeError:
+
+	""" Raised when a date/time string cannot be parsed """
+
+public class InvalidDateError extends DateTimeError:
+
+	""" Raised when date components are invalid """
+
+public class TimezoneError extends DateTimeError:
+
+	""" Raised when a timezone abbreviation or UTC offset is invalid """
+
+export {
+	DateParseError,
+	DateTimeError,
+	InvalidDateError,
+	TimezoneError
+}

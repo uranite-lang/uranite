@@ -1,11 +1,12 @@
+
 #
 # @author hxAri (hxari)
-# @create 2026-05-09 05:00
-# @update 2026-06-21 01:44
+# @create 2026-12-03 00:00
+# @update 2026-12-04 00:20
 # @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/os/vfs/mount.urn
 #
 # Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
-# Uranite Licence under GNU General Public Licence v3
+# Uranite License under GNU General Public License v3
 #
 # Provides mount point management for the virtual filesystem, binding filesystem instances to directory VNodes and tracking active mounts in a global mount table.
 #
@@ -167,14 +168,14 @@ public class MountTable:
         while slotIndex < self.capacity:
             if self.mountIds.get( slotIndex ) == 0:
                 I64 id = self.nextMountId
-                self.nextMountId = self.nextMountId + 1
+                self.nextMountId++
                 self.mountIds.set( slotIndex, id )
                 self.mountPoints.set( slotIndex, mountPointVnode )
                 self.fsIds.set( slotIndex, fsId )
                 self.rootInodes.set( slotIndex, rootInode )
                 self.fsTypes.set( slotIndex, fsType )
                 self.mountFlags.set( slotIndex, flags )
-                self.count = self.count + 1
+                self.count++
                 self.lock.unlock()
                 return id
             slotIndex = slotIndex + 1
@@ -203,7 +204,7 @@ public class MountTable:
                 self.rootInodes.set( slotIndex, 0 )
                 self.fsTypes.set( slotIndex, 0 )
                 self.mountFlags.set( slotIndex, 0 )
-                self.count = self.count - 1
+                self.count--
                 self.lock.unlock()
                 return True
             slotIndex = slotIndex + 1

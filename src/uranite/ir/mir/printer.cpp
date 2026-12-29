@@ -92,6 +92,7 @@ namespace uranite::ir::mir {
 			case MIRInstructionKind::ConstantChar:
 				this->outputStream << " '" << instruction.charConstantValue << "'";
 				break;
+			case MIRInstructionKind::MakeClosure:
 			case MIRInstructionKind::CallFunction:
 			case MIRInstructionKind::LoadVariable:
 				if( instruction.calledFunctionQualifiedName.empty() == false ) {
@@ -166,6 +167,7 @@ namespace uranite::ir::mir {
 			case MIRInstructionKind::HeapAllocate:         return "heap.alloc";
 			case MIRInstructionKind::HeapFree:             return "heap.free";
 			case MIRInstructionKind::AddressOf:            return "addressof";
+			case MIRInstructionKind::MakeClosure:          return "makeclosure";
 			case MIRInstructionKind::CallFunction:         return "call";
 			case MIRInstructionKind::CallVirtual:          return "vcall";
 			case MIRInstructionKind::ReturnValue:          return "ret";
@@ -177,6 +179,7 @@ namespace uranite::ir::mir {
 			case MIRInstructionKind::ConstructObject:      return "construct";
 			case MIRInstructionKind::DestructObject:       return "destruct";
 			case MIRInstructionKind::LoadVirtualTable:     return "load.vtable";
+			case MIRInstructionKind::LoadMetadataField:    return "load.meta";
 			case MIRInstructionKind::ConstantInteger:      return "const.i";
 			case MIRInstructionKind::ConstantFloat:        return "const.f";
 			case MIRInstructionKind::ConstantBoolean:      return "const.b";
@@ -184,10 +187,12 @@ namespace uranite::ir::mir {
 			case MIRInstructionKind::ConstantChar:         return "const.c";
 			case MIRInstructionKind::ConstantNone:         return "const.none";
 			case MIRInstructionKind::CastType:             return "cast";
+			case MIRInstructionKind::BoxUnion:             return "box.union";
 			case MIRInstructionKind::InstanceOfCheck:      return "instanceof";
 			case MIRInstructionKind::PhiNode:              return "phi";
 			case MIRInstructionKind::ThrowException:       return "throw";
 			case MIRInstructionKind::LandingPad:           return "landingpad";
+			case MIRInstructionKind::ResumeException:      return "resume";
 			case MIRInstructionKind::DeferPush:            return "defer.push";
 			case MIRInstructionKind::DeferEmit:            return "defer.emit";
 			case MIRInstructionKind::InlineAssembly:       return "asm";

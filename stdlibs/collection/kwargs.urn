@@ -1,11 +1,12 @@
+
 #
 # @author hxAri (hxari)
 # @create 2026-05-28 01:00
-# @update 2026-06-21 01:44
+# @update 2026-12-04 00:20
 # @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/collection/kwargs.urn
 #
 # Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
-# Uranite Licence under GNU General Public Licence v3
+# Uranite License under GNU General Public License v3
 #
 # Keyword parameter container. Wraps parallel key/value Memory<T> buffers.
 # Constructed by the compiler at call sites for Type name{} parameters.
@@ -430,7 +431,7 @@ public class Kwargs<T> implements ImmutableMapping<String,T>:
         """
         
         I64 elementIndex = 0
-        I64 elementCount = element.length()
+        I64 elementCount = element.length
         while elementIndex < elementCount:
             if self.containsValue( element.get( elementIndex ) ) == False:
                 return False
@@ -644,7 +645,7 @@ public class KwargsIterator<T> implements Iterator<Pair<String, T>>:
         """
 
         Pair<String, T> entry = new Pair<String, T>( self.keyData.get( self.position ), self.valueData.get( self.position ) )
-        self.position = self.position + 1
+        self.position++
         return entry
 
 

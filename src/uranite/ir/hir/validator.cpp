@@ -501,10 +501,33 @@ namespace uranite::ir::hir {
 				}
 				break;
 			}
+			case HIRNodeKind::BoxUnion: {
+				HIRBoxUnion& boxNode = static_cast<HIRBoxUnion&>( *expression );
+				if( boxNode.sourceExpression == nullptr ) {
+					this->addError( "union box has null source expression", boxNode.sourceLocation );
+				}
+				else {
+					this->validateExpression( boxNode.sourceExpression );
+				}
+				if( boxNode.targetUnionType == nullptr ) {
+					this->addError( "union box has null target type", boxNode.sourceLocation );
+				}
+				break;
+			}
 			case HIRNodeKind::Lambda: {
 				HIRLambda& lambda = static_cast<HIRLambda&>( *expression );
 				if( lambda.lambdaBody != nullptr ) {
 					this->validateBlock( *lambda.lambdaBody );
+				}
+				break;
+			}
+			case HIRNodeKind::MethodReference: {
+				HIRMethodReference& methodReference = static_cast<HIRMethodReference&>( *expression );
+				if( methodReference.isStaticReference == false && methodReference.receiverExpression != nullptr ) {
+					this->validateExpression( methodReference.receiverExpression );
+				}
+				if( methodReference.methodName.empty() ) {
+					this->addError( "method reference has empty method name", methodReference.sourceLocation );
 				}
 				break;
 			}
@@ -518,6 +541,7 @@ namespace uranite::ir::hir {
 			case HIRNodeKind::FloatLiteral:
 			case HIRNodeKind::BooleanLiteral:
 			case HIRNodeKind::StringLiteral:
+			case HIRNodeKind::RegexLiteral:
 			case HIRNodeKind::CharLiteral:
 			case HIRNodeKind::NoneLiteral:
 			case HIRNodeKind::Identifier:

@@ -1,11 +1,12 @@
+
 #
 # @author hxAri (hxari)
 # @create 2026-05-28 01:00
-# @update 2026-07-20 02:14
+# @update 2026-12-04 00:20
 # @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/collection/args.urn
 #
 # Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
-# Uranite Licence under GNU General Public Licence v3
+# Uranite License under GNU General Public License v3
 #
 # Variadic parameter container. Wraps a Memory<T> buffer with a count.
 # Constructed by the compiler at call sites for Type name[] parameters.
@@ -70,7 +71,7 @@ public class Args<T> implements ImmutableSequence<T>, Iterator<T>:
         """ Return the next element and advance the iterator position. """
 
         T element = self.data.get( self.position )
-        self.position = self.position + 1
+        self.position++
         return element
     
     public function get( self, I64 index ) -> T:
@@ -151,7 +152,7 @@ public class Args<T> implements ImmutableSequence<T>, Iterator<T>:
 
         """ Check whether all given elements exist in the argument list. """
 
-        I64 elementCount = element.length()
+        I64 elementCount = element.length
         for I64 checkIndex=0; checkIndex<elementCount; checkIndex++:
             if self.contains( element.get( checkIndex ) ) == False:
                 return False

@@ -18,12 +18,436 @@
 
 #include <unordered_set>
 
+#include "uranite/common/enum-value.hpp"
 #include "uranite/descriptor/descriptor.hpp"
 #include "uranite/semantic/analyzer.hpp"
 
 namespace uranite::semantic {
 	
 	bool substitutionMapIsSelfReferential( const std::unordered_map<std::string, TypeSharedPointer>& substitutionMap );
+	
+	/**
+	 * @brief Looks up the compiler intrinsic backing a primitive wrapper method.
+	 *
+	 * The intrinsic registry is constructed lazily once and consulted for the
+	 * concrete wrapper type and, when absent there, for each descriptor parent
+	 * type in turn. This mirrors the dispatch performed by code generation so a
+	 * `native` declaration can be validated against the intrinsics that will
+	 * actually be emitted.
+	 *
+	 * @param typeName The short class name of the wrapper type (for example `I64`).
+	 * @param methodName The short method name to resolve.
+	 * @return A pointer to the matching intrinsic descriptor, or `nullptr` when none exists.
+	 *
+	 * Complexity:
+	 * Time: O(n) over descriptor methods in the type's inheritance chain.
+	 * Space: O(1)
+	 */
+	static const descriptor::BuiltinMethodDescriptor* lookupCompilerIntrinsic( const std::string& typeName, const std::string& methodName ) {
+		static const descriptor::Builtin intrinsicRegistry;
+		return intrinsicRegistry.lookupMethod( typeName, methodName );
+	}
+	
+	static bool validateRegexLiteralPattern(
+		const std::string& pattern,
+		const std::string& flags,
+		const lookup::SourceSharedPointer& source,
+		diagnostic::Engine& diagnosticEngine
+	) {
+		bool unicodeMode = flags.find( 'u' ) != std::string::npos;
+		size_t patternLength = pattern.size();
+		size_t scanIndex = 0;
+		int groupDepth = 0;
+		int groupCount = 0;
+		bool quantifiableAtom = false;
+		bool previousWasQuantifier = false;
+		std::unordered_set<std::string> namedGroups;
+		std::vector<std::string> namedBackreferences;
+		std::vector<int> numberedBackreferences;
+		std::function<bool( const std::string&, size_t )> failValidation = [&]( const std::string& message, size_t offset ) -> bool {
+			diagnosticEngine.error( source, fmt::format( "{} at pattern offset {}", message, offset ) );
+			return false;
+		};
+		std::function<bool( char character )> isHexDigitCharacter = []( char character ) -> bool {
+			return ( character >= '0' && character <= '9' ) || ( character >= 'a' && character <= 'f' ) || ( character >= 'A' && character <= 'F' );
+		};
+		std::function<bool( size_t, size_t )> bracedHexInRange = [&]( size_t digitsStart, size_t digitsEnd ) -> bool {
+			long hexValue = 0;
+			for( size_t hexIndex = digitsStart; hexIndex < digitsEnd; hexIndex++ ) {
+				char hexCharacter = pattern[hexIndex];
+				if( isHexDigitCharacter( hexCharacter ) == false ) {
+					return false;
+				}
+				int hexDigit = 0;
+				if( hexCharacter >= '0' && hexCharacter <= '9' ) {
+					hexDigit = hexCharacter - '0';
+				}
+				else if( hexCharacter >= 'a' && hexCharacter <= 'f' ) {
+					hexDigit = hexCharacter - 'a' + 10;
+				}
+				else {
+					hexDigit = hexCharacter - 'A' + 10;
+				}
+				hexValue = hexValue * 16 + hexDigit;
+				if( hexValue > 0x10FFFF ) {
+					return false;
+				}
+			}
+			return true;
+		};
+		std::function<bool( char character )> isNameStartCharacter = []( char character ) -> bool {
+			return ( character >= 'a' && character <= 'z' ) || ( character >= 'A' && character <= 'Z' ) || character == '_';
+		};
+		std::function<bool( char character )> isNameCharacter = [&]( char character ) -> bool {
+			return isNameStartCharacter( character ) || ( character >= '0' && character <= '9' );
+		};
+		while( scanIndex < patternLength ) {
+			char currentCharacter = pattern[scanIndex];
+			if( currentCharacter == '[' ) {
+				size_t classStartOffset = scanIndex;
+				scanIndex++;
+				if( scanIndex < patternLength && pattern[scanIndex] == '^' ) {
+					scanIndex++;
+				}
+				bool firstClassCharacter = true;
+				bool closedClass = false;
+				int previousClassCharacter = -1;
+				while( scanIndex < patternLength ) {
+					char classCharacter = pattern[scanIndex];
+					if( classCharacter == '\\' ) {
+						if( scanIndex + 1 >= patternLength ) {
+							return failValidation( "trailing backslash in character class", scanIndex );
+						}
+						char escapedCharacter = pattern[scanIndex + 1];
+						if( escapedCharacter == 'x' ) {
+							if( scanIndex + 3 >= patternLength || isHexDigitCharacter( pattern[scanIndex + 2 ] ) == false || isHexDigitCharacter( pattern[scanIndex + 3 ] ) == false ) {
+								return failValidation( "invalid \\x escape in character class", scanIndex );
+							}
+							scanIndex+= 4;
+						}
+						else if( escapedCharacter == 'u' ) {
+							if( scanIndex + 5 >= patternLength || isHexDigitCharacter( pattern[scanIndex + 2 ] ) == false || isHexDigitCharacter( pattern[scanIndex + 3 ] ) == false || isHexDigitCharacter( pattern[scanIndex + 4 ] ) == false || isHexDigitCharacter( pattern[scanIndex + 5 ] ) == false ) {
+								return failValidation( "invalid \\u escape in character class", scanIndex );
+							}
+							scanIndex+= 6;
+						}
+						else {
+							scanIndex+= 2;
+						}
+						previousClassCharacter = -1;
+						firstClassCharacter = false;
+						continue;
+					}
+					if( classCharacter == ']' && firstClassCharacter == false ) {
+						closedClass = true;
+						scanIndex++;
+						break;
+					}
+					if( classCharacter == '-' && previousClassCharacter >= 0 && scanIndex + 1 < patternLength && pattern[scanIndex + 1] != ']' ) {
+						int rangeHighCharacter = static_cast<unsigned char>( pattern[scanIndex + 1] );
+						if( rangeHighCharacter < previousClassCharacter ) {
+							return failValidation( "invalid character class range", scanIndex );
+						}
+						previousClassCharacter = -1;
+						firstClassCharacter = false;
+						scanIndex++;
+						continue;
+					}
+					previousClassCharacter = static_cast<unsigned char>( classCharacter );
+					firstClassCharacter = false;
+					scanIndex++;
+				}
+				if( closedClass == false ) {
+					return failValidation( "unterminated character class", classStartOffset );
+				}
+				quantifiableAtom = true;
+				previousWasQuantifier = false;
+				continue;
+			}
+			if( currentCharacter == '(' ) {
+				if( scanIndex + 1 < patternLength && pattern[scanIndex + 1] == '?' ) {
+					if( scanIndex + 2 >= patternLength ) {
+						return failValidation( "unterminated group extension", scanIndex );
+					}
+					char extensionCharacter = pattern[scanIndex + 2];
+					if( extensionCharacter == ':' || extensionCharacter == '=' || extensionCharacter == '!' ) {
+						groupDepth++;
+						scanIndex+= 3;
+						quantifiableAtom = false;
+						previousWasQuantifier = false;
+						continue;
+					}
+					if( extensionCharacter == '#' ) {
+						size_t commentEnd = pattern.find( ')', scanIndex + 3 );
+						if( commentEnd == std::string::npos ) {
+							return failValidation( "unterminated comment group", scanIndex );
+						}
+						scanIndex = commentEnd + 1;
+						quantifiableAtom = false;
+						previousWasQuantifier = false;
+						continue;
+					}
+					if( extensionCharacter == '<' ) {
+						if( scanIndex + 3 < patternLength && ( pattern[scanIndex + 3] == '=' || pattern[scanIndex + 3] == '!' ) ) {
+							groupDepth++;
+							scanIndex+= 4;
+							quantifiableAtom = false;
+							previousWasQuantifier = false;
+							continue;
+						}
+						size_t nameEnd = pattern.find( '>', scanIndex + 3 );
+						if( nameEnd == std::string::npos ) {
+							return failValidation( "unterminated named capture group", scanIndex );
+						}
+						std::string groupName = pattern.substr( scanIndex + 3, nameEnd - scanIndex - 3 );
+						if( groupName.empty() || isNameStartCharacter( groupName[0] ) == false ) {
+							return failValidation( "invalid capture group name", scanIndex );
+						}
+						for( char nameCharacter : groupName ) {
+							if( isNameCharacter( nameCharacter ) == false ) {
+								return failValidation( "invalid capture group name", scanIndex );
+							}
+						}
+						if( namedGroups.count( groupName ) > 0 ) {
+							return failValidation( fmt::format( "duplicate capture group name \"{}\"", groupName ), scanIndex );
+						}
+						namedGroups.insert( groupName );
+						groupCount++;
+						groupDepth++;
+						scanIndex = nameEnd + 1;
+						quantifiableAtom = false;
+						previousWasQuantifier = false;
+						continue;
+					}
+					size_t flagScanIndex = scanIndex + 2;
+					bool seenMinus = false;
+					bool seenFlagCharacter = false;
+					while( flagScanIndex < patternLength && pattern[flagScanIndex] != ')' && pattern[flagScanIndex] != ':' ) {
+						char flagCharacter = pattern[flagScanIndex];
+						if( flagCharacter == '-' ) {
+							if( seenMinus ) {
+								return failValidation( "invalid inline modifier group", scanIndex );
+							}
+							seenMinus = true;
+						}
+						else if( flagCharacter == 'i' || flagCharacter == 'm' || flagCharacter == 's' || flagCharacter == 'x' || flagCharacter == 'u' ) {
+							seenFlagCharacter = true;
+						}
+						else {
+							return failValidation( "invalid inline modifier group", scanIndex );
+						}
+						flagScanIndex++;
+					}
+					if( flagScanIndex >= patternLength ) {
+						return failValidation( "unterminated inline modifier group", scanIndex );
+					}
+					if( seenFlagCharacter == false && seenMinus == false ) {
+						return failValidation( "invalid inline modifier group", scanIndex );
+					}
+					if( pattern[flagScanIndex] == ':' ) {
+						groupDepth++;
+					}
+					scanIndex = flagScanIndex + 1;
+					quantifiableAtom = false;
+					previousWasQuantifier = false;
+					continue;
+				}
+				groupCount++;
+				groupDepth++;
+				scanIndex++;
+				quantifiableAtom = false;
+				previousWasQuantifier = false;
+				continue;
+			}
+			if( currentCharacter == ')' ) {
+				if( groupDepth <= 0 ) {
+					return failValidation( "unmatched closing parenthesis", scanIndex );
+				}
+				groupDepth--;
+				scanIndex++;
+				quantifiableAtom = true;
+				previousWasQuantifier = false;
+				continue;
+			}
+			if( currentCharacter == '|' ) {
+				scanIndex++;
+				quantifiableAtom = false;
+				previousWasQuantifier = false;
+				continue;
+			}
+			if( currentCharacter == '*' || currentCharacter == '+' || currentCharacter == '?' ) {
+				if( quantifiableAtom == false ) {
+					return failValidation( "quantifier without preceding atom", scanIndex );
+				}
+				if( previousWasQuantifier ) {
+					return failValidation( "double quantifier", scanIndex );
+				}
+				scanIndex++;
+				if( scanIndex < patternLength && ( pattern[scanIndex] == '?' || pattern[scanIndex] == '+' ) ) {
+					scanIndex++;
+				}
+				previousWasQuantifier = true;
+				continue;
+			}
+			if( currentCharacter == '{' ) {
+				size_t closeBraceIndex = pattern.find( '}', scanIndex + 1 );
+				bool looksLikeQuantifier = false;
+				long quantifierMinimum = -1;
+				long quantifierMaximum = -1;
+				if( closeBraceIndex != std::string::npos && closeBraceIndex > scanIndex + 1 ) {
+					std::string quantifierBody = pattern.substr( scanIndex + 1, closeBraceIndex - scanIndex - 1 );
+					size_t commaPosition = quantifierBody.find( ',' );
+					std::string minimumPart = commaPosition == std::string::npos ? quantifierBody : quantifierBody.substr( 0, commaPosition );
+					std::string maximumPart = commaPosition == std::string::npos ? "" : quantifierBody.substr( commaPosition + 1 );
+					bool minimumIsDigits = minimumPart.empty() == false;
+					for( char digitCharacter : minimumPart ) {
+						if( digitCharacter < '0' || digitCharacter > '9' ) {
+							minimumIsDigits = false;
+						}
+					}
+					bool maximumIsDigits = true;
+					for( char digitCharacter : maximumPart ) {
+						if( digitCharacter < '0' || digitCharacter > '9' ) {
+							maximumIsDigits = false;
+						}
+					}
+					if( minimumIsDigits && maximumIsDigits ) {
+						looksLikeQuantifier = true;
+						quantifierMinimum = std::stol( minimumPart );
+						if( commaPosition == std::string::npos ) {
+							quantifierMaximum = quantifierMinimum;
+						}
+						else if( maximumPart.empty() ) {
+							quantifierMaximum = -1;
+						}
+						else {
+							quantifierMaximum = std::stol( maximumPart );
+						}
+					}
+				}
+				if( looksLikeQuantifier ) {
+					if( quantifiableAtom == false ) {
+						return failValidation( "quantifier without preceding atom", scanIndex );
+					}
+					if( previousWasQuantifier ) {
+						return failValidation( "double quantifier", scanIndex );
+					}
+					if( quantifierMaximum >= 0 && quantifierMaximum < quantifierMinimum ) {
+						return failValidation( "quantifier range minimum exceeds maximum", scanIndex );
+					}
+					scanIndex = closeBraceIndex + 1;
+					if( scanIndex < patternLength && ( pattern[scanIndex] == '?' || pattern[scanIndex] == '+' ) ) {
+						scanIndex++;
+					}
+					previousWasQuantifier = true;
+					continue;
+				}
+			}
+			if( currentCharacter == '\\' ) {
+				if( scanIndex + 1 >= patternLength ) {
+					return failValidation( "trailing backslash", scanIndex );
+				}
+				char escapedCharacter = pattern[scanIndex + 1];
+				if( escapedCharacter >= '1' && escapedCharacter <= '9' ) {
+					size_t digitEndIndex = scanIndex + 1;
+					int backreferenceNumber = 0;
+					while( digitEndIndex < patternLength && pattern[digitEndIndex] >= '0' && pattern[digitEndIndex] <= '9' ) {
+						backreferenceNumber = backreferenceNumber * 10 + ( pattern[digitEndIndex] - '0' );
+						digitEndIndex++;
+					}
+					numberedBackreferences.push_back( backreferenceNumber );
+					scanIndex = digitEndIndex;
+					quantifiableAtom = true;
+					previousWasQuantifier = false;
+					continue;
+				}
+				if( escapedCharacter == 'k' ) {
+					if( scanIndex + 2 >= patternLength || pattern[scanIndex + 2] != '<' ) {
+						return failValidation( "invalid named backreference", scanIndex );
+					}
+					size_t nameEnd = pattern.find( '>', scanIndex + 3 );
+					if( nameEnd == std::string::npos ) {
+						return failValidation( "unterminated named backreference", scanIndex );
+					}
+					namedBackreferences.push_back( pattern.substr( scanIndex + 3, nameEnd - scanIndex - 3 ) );
+					scanIndex = nameEnd + 1;
+					quantifiableAtom = true;
+					previousWasQuantifier = false;
+					continue;
+				}
+				if( escapedCharacter == 'x' ) {
+					if( scanIndex + 2 < patternLength && pattern[scanIndex + 2] == '{' ) {
+						size_t braceEnd = pattern.find( '}', scanIndex + 3 );
+						if( braceEnd == std::string::npos || braceEnd == scanIndex + 3 || bracedHexInRange( scanIndex + 3, braceEnd ) == false ) {
+							return failValidation( "invalid \\x escape", scanIndex );
+						}
+						scanIndex = braceEnd + 1;
+					}
+					else {
+						if( scanIndex + 3 >= patternLength || isHexDigitCharacter( pattern[scanIndex + 2] ) == false || isHexDigitCharacter( pattern[scanIndex + 3] ) == false ) {
+							return failValidation( "invalid \\x escape", scanIndex );
+						}
+						scanIndex+= 4;
+					}
+					quantifiableAtom = true;
+					previousWasQuantifier = false;
+					continue;
+				}
+				if( escapedCharacter == 'u' ) {
+					if( scanIndex + 2 < patternLength && pattern[scanIndex + 2] == '{' ) {
+						size_t braceEnd = pattern.find( '}', scanIndex + 3 );
+						if( braceEnd == std::string::npos || braceEnd == scanIndex + 3 || bracedHexInRange( scanIndex + 3, braceEnd ) == false ) {
+							return failValidation( "invalid \\u escape", scanIndex );
+						}
+						scanIndex = braceEnd + 1;
+					}
+					else {
+						if( scanIndex + 5 >= patternLength || isHexDigitCharacter( pattern[scanIndex + 2] ) == false || isHexDigitCharacter( pattern[scanIndex + 3] ) == false || isHexDigitCharacter( pattern[scanIndex + 4] ) == false || isHexDigitCharacter( pattern[scanIndex + 5] ) == false ) {
+							return failValidation( "invalid \\u escape", scanIndex );
+						}
+						scanIndex+= 6;
+					}
+					quantifiableAtom = true;
+					previousWasQuantifier = false;
+					continue;
+				}
+				bool isAssertionEscape = escapedCharacter == 'b' || escapedCharacter == 'B' || escapedCharacter == 'A' || escapedCharacter == 'z' || escapedCharacter == 'Z';
+				bool isShorthandEscape = escapedCharacter == 'd' || escapedCharacter == 'D' || escapedCharacter == 'w' || escapedCharacter == 'W' || escapedCharacter == 's' || escapedCharacter == 'S';
+				bool isControlEscape = escapedCharacter == 'n' || escapedCharacter == 'r' || escapedCharacter == 't' || escapedCharacter == 'f' || escapedCharacter == 'v' || escapedCharacter == '0';
+				bool isAlphaEscape = ( escapedCharacter >= 'a' && escapedCharacter <= 'z' ) || ( escapedCharacter >= 'A' && escapedCharacter <= 'Z' );
+				if( unicodeMode && isAssertionEscape == false && isShorthandEscape == false && isControlEscape == false && isAlphaEscape ) {
+					return failValidation( "invalid escape sequence in unicode mode", scanIndex );
+				}
+				scanIndex+= 2;
+				quantifiableAtom = isAssertionEscape == false;
+				previousWasQuantifier = false;
+				continue;
+			}
+			if( currentCharacter == '^' || currentCharacter == '$' ) {
+				scanIndex++;
+				quantifiableAtom = false;
+				previousWasQuantifier = false;
+				continue;
+			}
+			scanIndex++;
+			quantifiableAtom = true;
+			previousWasQuantifier = false;
+		}
+		if( groupDepth != 0 ) {
+			return failValidation( "unmatched opening parenthesis", patternLength );
+		}
+		for( int backreferenceNumber : numberedBackreferences ) {
+			if( backreferenceNumber > groupCount ) {
+				return failValidation( "backreference to undefined group", patternLength );
+			}
+		}
+		for( const std::string& backreferenceName : namedBackreferences ) {
+			if( namedGroups.count( backreferenceName ) == 0 ) {
+				return failValidation( fmt::format( "backreference to undefined named group \"{}\"", backreferenceName ), patternLength );
+			}
+		}
+		return true;
+	}
 	
 	/**
 	 * @brief Recursively checks if an expression or any of its sub-expressions contain a yield.
@@ -180,9 +604,8 @@ namespace uranite::semantic {
 		builtinRegistry.populateSemaTypes( this->typeRegistry );
 	}
 	
-	void Analyzer::setUserImportScope( const std::string& sourceFile, const std::unordered_set<std::string>& importedIdentifiers ) {
-		this->userSourceFile_ = sourceFile;
-		this->userImportedIdentifiers_ = importedIdentifiers;
+	void Analyzer::setModuleImportScopes( const std::unordered_map<std::string, ModuleImportScope>& moduleImportScopes ) {
+		this->moduleImportScopes_ = moduleImportScopes;
 	}
 	
 	void Analyzer::importModuleTypes( const std::unordered_map<std::string, TypeSharedPointer>& types ) {
@@ -491,11 +914,18 @@ namespace uranite::semantic {
 				for( TypeSharedPointer& genericParameter : enumType->genericParameters ) {
 					this->typeRegistry.unregisterType( genericParameter->name );
 				}
-					int moduleEnumDiscriminant = 0;
+					int64_t moduleEnumDiscriminant = 0;
 					for( ast::nodes::EnumVariantSharedPointer& variant : enumDeclaration.variants ) {
 						EnumVariantInfo variantInfo;
 						variantInfo.name = variant->name;
-						variantInfo.discriminant = moduleEnumDiscriminant++;
+						int64_t moduleExplicitValue = 0;
+						if( variant->backedValue != nullptr && common::evaluateEnumBackedValue( variant->backedValue, moduleExplicitValue ) ) {
+							variantInfo.discriminant = moduleExplicitValue;
+						}
+						else {
+							variantInfo.discriminant = moduleEnumDiscriminant;
+						}
+						moduleEnumDiscriminant = variantInfo.discriminant + 1;
 						enumType->variants.push_back( variantInfo );
 					}
 					this->popScope();
@@ -517,6 +947,7 @@ namespace uranite::semantic {
 				}
 				TypeSharedPointer returnType = externDeclaration.returnType ? this->resolveType( externDeclaration.returnType ) : this->typeRegistry.getVoid();
 				TypeSharedPointer functionType = this->typeRegistry.makeFunction( parameterTypes, returnType, externDeclaration.isVariadic );
+				std::static_pointer_cast<FunctionType>( functionType )->isExtern = true;
 				std::static_pointer_cast<FunctionType>( functionType )->parameterNames = std::move( parameterNames );
 				SymbolSharedPointer functionSymbol = std::make_shared<Symbol>( externDeclaration.name, Symbol::Kind::Function, externDeclaration.source, functionType );
 				functionSymbol->access = externDeclaration.access;
@@ -868,6 +1299,7 @@ namespace uranite::semantic {
 					}
 					TypeSharedPointer returnType = externDeclaration.returnType ? this->resolveType( externDeclaration.returnType ) : this->typeRegistry.getVoid();
 					TypeSharedPointer functionType = this->typeRegistry.makeFunction( parameterTypes, returnType, externDeclaration.isVariadic );
+					std::static_pointer_cast<FunctionType>( functionType )->isExtern = true;
 					std::static_pointer_cast<FunctionType>( functionType )->parameterNames = std::move( parameterNames );
 					SymbolSharedPointer functionSymbol = std::make_shared<Symbol>( externDeclaration.name, Symbol::Kind::Function, externDeclaration.source, functionType );
 					functionSymbol->access = externDeclaration.access;
@@ -1086,6 +1518,7 @@ namespace uranite::semantic {
 				methodInformation.isProperty = functionDeclaration.isProperty;
 				methodInformation.isStatic = functionDeclaration.isStatic;
 				methodInformation.isVirtual = functionDeclaration.isVirtual || functionDeclaration.isAbstract;
+				methodInformation.isNative = functionDeclaration.isNative;
 				methodInformation.name = functionDeclaration.name;
 				methodInformation.type = methodFunctionType;
 				methodInformation.virtualTableIndex = -1;
@@ -1155,10 +1588,14 @@ namespace uranite::semantic {
 		this->isAnalyzingAssignTarget_ = true;
 		TypeSharedPointer targetType = this->analyzeExpression( statement.target );
 		this->isAnalyzingAssignTarget_ = false;
+		TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+		this->expectedTypeHint = targetType;
 		TypeSharedPointer valueType = this->analyzeExpression( statement.value );
+		this->expectedTypeHint = savedExpectedTypeHint;
 		if( statement.target->kind == ast::Node::Kind::IdentifierExpression ) {
 			ast::nodes::IdentifierExpression& identifierExpression = static_cast<ast::nodes::IdentifierExpression&>( *statement.target );
-			SymbolSharedPointer variableSymbol = this->currentScope->lookup( identifierExpression.name );
+			std::vector<SymbolSharedPointer> variableCandidates = this->preferLocalModuleSymbols( identifierExpression.name, this->currentScope->lookupAll( identifierExpression.name ) );
+			SymbolSharedPointer variableSymbol = variableCandidates.empty() ? nullptr : variableCandidates[0];
 			if( variableSymbol && variableSymbol->isMutable == false ) {
 				std::string immutableErrorMessage = fmt::format( "cannot assign to immutable variable \"{}\"", identifierExpression.name );
 				this->diagnostic.error( statement.source, immutableErrorMessage, "declare with \"mut\" to make it mutable" );
@@ -1173,6 +1610,10 @@ namespace uranite::semantic {
 		}
 		if( statement.target->kind == ast::Node::Kind::MemberAccessExpression ) {
 			ast::nodes::MemberAccessExpression& memberExpression = static_cast<ast::nodes::MemberAccessExpression&>( *statement.target );
+			if( this->isReservedMetadataName( memberExpression.member ) ) {
+				std::string readonlyMetadataErrorMessage = fmt::format( "cannot assign to read-only metadata field \"{}\"", memberExpression.member );
+				this->diagnostic.error( statement.source, readonlyMetadataErrorMessage );
+			}
 			if( targetType ) {
 				TypeSharedPointer objectType = this->analyzeExpression( memberExpression.object );
 				if( objectType && objectType->kind == Type::Kind::Class ) {
@@ -1197,7 +1638,12 @@ namespace uranite::semantic {
 				}
 			}
 		}
-		if( targetType && valueType && this->typeRegistry.isAssignable( targetType, valueType ) == false ) {
+		if( this->isRejectedCallableConversion( targetType, statement.value, valueType ) ) {
+			std::string callableConversionErrorMessage = fmt::format( "cannot assign runtime function value of type \"{}\" to Callable \"{}\": only compile-time function symbols, lambdas, and method references can convert to Callable", valueType->toString(), targetType->toString() );
+			this->diagnostic.error( statement.source, callableConversionErrorMessage );
+		}
+		else if( targetType && valueType &&
+			this->isExpectedTypeCompatibleWithArgument( targetType, statement.value, valueType ) == false ) {
 			std::string assignErrorMessage = fmt::format( "cannot assign value of type \"{}\" to target of type \"{}\"", valueType->toString(), targetType->toString() );
 			this->diagnostic.error( statement.source, assignErrorMessage );
 		}
@@ -1227,21 +1673,21 @@ namespace uranite::semantic {
 			case token::Type::LessThan:
 			case token::Type::LessThanEqual:
 			case token::Type::NotEqual: {
-				auto isStringComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
+				std::function<bool( const TypeSharedPointer& )> isStringComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
 					if( comparisonType == nullptr ) {
 						return false;
 					}
 					return comparisonType->kind == Type::Kind::String ||
 						( comparisonType->kind == Type::Kind::Class && comparisonType->qualified == qualname::String );
 				};
-				auto isBooleanComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
+				std::function<bool( const TypeSharedPointer& )> isBooleanComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
 					if( comparisonType == nullptr ) {
 						return false;
 					}
 					return comparisonType->kind == Type::Kind::Bool ||
 						( comparisonType->kind == Type::Kind::Class && comparisonType->qualified == qualname::Boolean );
 				};
-				auto isNumericComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
+				std::function<bool( const TypeSharedPointer& )> isNumericComparisonType = []( const TypeSharedPointer& comparisonType ) -> bool {
 					if( comparisonType == nullptr ) {
 						return false;
 					}
@@ -1314,6 +1760,41 @@ namespace uranite::semantic {
 						}
 					}
 				}
+				if( rightSideType->kind == Type::Kind::Interface ) {
+					InterfaceTypeSharedPointer interfaceType = std::static_pointer_cast<InterfaceType>( rightSideType );
+					std::vector<TypeSharedPointer> typesToCheck;
+					typesToCheck.push_back( interfaceType );
+					for( TypeSharedPointer& parentInterface : interfaceType->parentInterfaces ) {
+						typesToCheck.push_back( parentInterface );
+					}
+					if( interfaceType->parentInterfaces.empty() && interfaceType->astDeclaration ) {
+						for( ast::nodes::TypeNodeSharedPointer& parentNode : interfaceType->astDeclaration->parentInterfaces ) {
+							std::string parentName;
+							if( parentNode->kind == ast::Node::Kind::SimpleType ) {
+								parentName = static_cast<ast::nodes::SimpleTypeNode&>( *parentNode ).name;
+							}
+							else if( parentNode->kind == ast::Node::Kind::GenericType ) {
+								parentName = static_cast<ast::nodes::GenericTypeNode&>( *parentNode ).name;
+							}
+							if( parentName.empty() == false ) {
+								TypeSharedPointer resolvedType = this->typeRegistry.lookupType( parentName );
+								if( resolvedType ) {
+									typesToCheck.push_back( resolvedType );
+								}
+							}
+						}
+					}
+					for( TypeSharedPointer& checkType : typesToCheck ) {
+						std::string checkBaseName = checkType->name;
+						size_t angleBracketPosition = checkBaseName.find( '<' );
+						if( angleBracketPosition != std::string::npos ) {
+							checkBaseName = checkBaseName.substr( 0, angleBracketPosition );
+						}
+						if( checkType->qualified.find( qualname::Indexable ) == 0 || checkBaseName == qualname::interfaces::indexable::Name ) {
+							return this->typeRegistry.getBool();
+						}
+					}
+				}
 				std::string inOperatorErrorMessage = fmt::format( "type \"{}\" does not support \"in\" operator; implement Indexable interface with \"contains\" method", rightSideType->toString() );
 				this->diagnostic.error( expression.source, inOperatorErrorMessage );
 				return this->typeRegistry.getBool();
@@ -1337,10 +1818,30 @@ namespace uranite::semantic {
 			case token::Type::Star: {
 				bool leftIsNumeric = leftSideType->isNumeric() || descriptor::Builtin::numericOopNames.count( leftSideType->name ) > 0;
 				bool rightIsNumeric = rightSideType->isNumeric() || descriptor::Builtin::numericOopNames.count( rightSideType->name ) > 0;
+				if( leftSideType->kind == Type::Kind::Pointer && rightIsNumeric &&
+					( expression.operation == token::Type::Plus || expression.operation == token::Type::Minus ) ) {
+					if( this->currentScope->isInsideUnsafe() == false ) {
+						this->diagnostic.error( expression.source, "pointer arithmetic requires \"unsafe\" block" );
+					}
+					return leftSideType;
+				}
 				if( leftIsNumeric && rightIsNumeric ) {
 					bool leftIsFloat = leftSideType->isFloatingPoint() || descriptor::Builtin::floatOopNames.count( leftSideType->name ) > 0;
 					bool rightIsFloat = rightSideType->isFloatingPoint() || descriptor::Builtin::floatOopNames.count( rightSideType->name ) > 0;
 					if( leftIsFloat || rightIsFloat ) {
+						std::function<bool( const TypeSharedPointer& )> isFloat32Operand = []( const TypeSharedPointer& operandType ) -> bool {
+							if( operandType->kind == Type::Kind::Float ) {
+								FloatTypeSharedPointer floatOperandType = std::dynamic_pointer_cast<FloatType>( operandType );
+								if( floatOperandType != nullptr ) {
+									return floatOperandType->bitWidth == 32;
+								}
+								return operandType->name.find( "f32" ) != std::string::npos || operandType->name.find( "F32" ) != std::string::npos;
+							}
+							return operandType->qualified == qualname::F32;
+						};
+						if( isFloat32Operand( leftSideType ) && isFloat32Operand( rightSideType ) ) {
+							return this->typeRegistry.getFloat32();
+						}
 						return this->typeRegistry.getFloat64();
 					}
 					return this->typeRegistry.getInteger64();
@@ -1386,8 +1887,17 @@ namespace uranite::semantic {
 		if( calleeType->kind == Type::Kind::Callable ) {
 			CallableTypeSharedPointer callableType = std::static_pointer_cast<CallableType>(calleeType);
 			for( size_t index = 0; index < expression.arguments.size(); index++ ) {
+				TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+				if( index < callableType->parameterTypes.size() ) {
+					this->expectedTypeHint = callableType->parameterTypes[index];
+				}
+				else {
+					this->expectedTypeHint = nullptr;
+				}
 				TypeSharedPointer argumentType = this->analyzeExpression( expression.arguments[index] );
-				if( index < callableType->parameterTypes.size() && argumentType && this->typeRegistry.isAssignable( callableType->parameterTypes[index], argumentType ) == false ) {
+				this->expectedTypeHint = savedExpectedTypeHint;
+				if( index < callableType->parameterTypes.size() && argumentType &&
+					this->isExpectedTypeCompatibleWithArgument( callableType->parameterTypes[index], expression.arguments[index], argumentType ) == false ) {
 					std::string expectedTypeName = callableType->parameterTypes[index]->toString();
 					std::string foundTypeName = argumentType->toString();
 					std::string argumentMismatchErrorMessage = fmt::format( "argument type mismatch: expected \"{}\" but found \"{}\"", expectedTypeName, foundTypeName );
@@ -1446,7 +1956,7 @@ namespace uranite::semantic {
 		}
 		if( expression.callee->kind == ast::Node::Kind::IdentifierExpression ) {
 			ast::nodes::IdentifierExpression& identifierCallee = static_cast<ast::nodes::IdentifierExpression&>( *expression.callee );
-			std::vector<SymbolSharedPointer> overloadCandidates = this->currentScope->lookupAll( identifierCallee.name );
+			std::vector<SymbolSharedPointer> overloadCandidates = this->preferLocalModuleSymbols( identifierCallee.name, this->currentScope->lookupAll( identifierCallee.name ) );
 			if( overloadCandidates.size() > 1 ) {
 				
 				// Determine the preferred source module: if candidates come from different
@@ -1504,7 +2014,7 @@ namespace uranite::semantic {
 						if( candidateFunction->parameterTypes[paramIndex]->toString() == argumentTypes[paramIndex]->toString() ) {
 							score += 2;
 						}
-						else if( this->typeRegistry.isAssignable( candidateFunction->parameterTypes[paramIndex], argumentTypes[paramIndex] ) ) {
+						else if( this->isExpectedTypeCompatibleWithArgument( candidateFunction->parameterTypes[paramIndex], expression.arguments[paramIndex], argumentTypes[paramIndex] ) ) {
 							score += 1;
 						}
 						else {
@@ -1612,12 +2122,16 @@ namespace uranite::semantic {
 			}
 		}
 		for( size_t index = 0; index < fixedParamCount && index < positionalArgCount; index++ ) {
-			TypeSharedPointer argumentType = this->analyzeExpression( expression.arguments[index] );
 			TypeSharedPointer expectedType = functionType->parameterTypes[index];
 			if( genericSubstitutionMap.empty() == false ) {
 				expectedType = this->substituteGenericParameters( expectedType, genericSubstitutionMap );
 			}
-			if( argumentType && this->typeRegistry.isAssignable( expectedType, argumentType ) == false ) {
+			TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+			this->expectedTypeHint = expectedType;
+			TypeSharedPointer argumentType = this->analyzeExpression( expression.arguments[index] );
+			this->expectedTypeHint = savedExpectedTypeHint;
+			if( argumentType &&
+				this->isExpectedTypeCompatibleWithArgument( expectedType, expression.arguments[index], argumentType ) == false ) {
 				std::string expectedTypeName = expectedType->toString();
 				std::string foundTypeName = argumentType->toString();
 				std::string functionArgumentMismatchErrorMessage = fmt::format( "argument type mismatch: expected \"{}\" but found \"{}\"", expectedTypeName, foundTypeName );
@@ -1625,7 +2139,6 @@ namespace uranite::semantic {
 			}
 		}
 		if( functionType->variadicParameterIndex >= 0 && functionType->variadicElementType ) {
-			size_t keywordOnlyCount = functionType->keywordOnlyParamNames.size();
 			size_t variadicEndIndex = positionalArgCount;
 			for( size_t index = fixedParamCount; index < variadicEndIndex; index++ ) {
 				TypeSharedPointer argumentType = this->analyzeExpression( expression.arguments[index] );
@@ -1749,6 +2262,7 @@ namespace uranite::semantic {
 	}
 	
 	void Analyzer::analyzeClassDeclaration( ast::nodes::ClassDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		ClassTypeSharedPointer classType = std::dynamic_pointer_cast<ClassType>( this->typeRegistry.lookupType( declaration.name ) );
 		if( classType == nullptr ) {
 			return;
@@ -1877,6 +2391,7 @@ namespace uranite::semantic {
 			}
 		}
 		for( std::shared_ptr<ast::nodes::FieldDeclarationNode>& fieldDeclaration : declaration.fields ) {
+			this->validateReservedMetadataName( fieldDeclaration->name, fieldDeclaration->source );
 			if( declaration.isBuiltin == false && fieldDeclaration->access == ast::AccessModifier::Default ) {
 				std::string visibilityErrorMessage = fmt::format( "field \"{}\" in class \"{}\" must have an explicit visibility modifier (public, private, or protect)", fieldDeclaration->name, declaration.name );
 				this->diagnostic.error( fieldDeclaration->source, visibilityErrorMessage );
@@ -1911,6 +2426,13 @@ namespace uranite::semantic {
 				if( constructorFunction.name == declaration.name ) {
 					for( ast::nodes::FunctionParameterSharedPointer& propertyParameter : constructorFunction.parameters ) {
 						if( propertyParameter->isProperty && propertyParameter->type ) {
+							if( this->promotedFieldConflicts( classType, propertyParameter->name ) ) {
+								this->diagnostic.error(
+									propertyParameter->source,
+									fmt::format( "promoted parameter \"{}\" conflicts with an existing field", propertyParameter->name )
+								);
+								continue;
+							}
 							TypeSharedPointer propertyType = this->resolveType( propertyParameter->type );
 							FieldInfo propertyFieldInformation;
 							propertyFieldInformation.name = propertyParameter->name;
@@ -1920,6 +2442,8 @@ namespace uranite::semantic {
 							classType->fields.push_back( propertyFieldInformation );
 							SymbolSharedPointer propertySymbol = std::make_shared<Symbol>( propertyParameter->name, Symbol::Kind::Field, propertyParameter->source, propertyFieldInformation.type );
 							propertySymbol->access = propertyParameter->propertyAccess;
+							// A promoted constructor parameter always initializes its field.
+							propertySymbol->isInitialized = true;
 							this->currentScope->define( propertyParameter->name, propertySymbol );
 						}
 					}
@@ -1942,73 +2466,7 @@ namespace uranite::semantic {
 				if( constructorMethod->kind == ast::Node::Kind::FunctionDeclaration ) {
 					ast::nodes::FunctionDeclaration& constructorFunction = static_cast<ast::nodes::FunctionDeclaration&>( *constructorMethod );
 					if( constructorFunction.name == declaration.name ) {
-						for( ast::nodes::FunctionParameterSharedPointer& propertyParameter : constructorFunction.parameters ) {
-							if( propertyParameter->isProperty ) {
-								initializedFieldNames.insert( propertyParameter->name );
-							}
-						}
-						std::vector<std::vector<ast::nodes::StatementSharedPointer>*> statementStack;
-						statementStack.push_back( &constructorFunction.body );
-						while( statementStack.empty() == false ) {
-							std::vector<ast::nodes::StatementSharedPointer>* currentStatements = statementStack.back();
-							statementStack.pop_back();
-							for( ast::nodes::StatementSharedPointer& bodyStatement : *currentStatements ) {
-								if( bodyStatement == nullptr ) {
-									continue;
-								}
-								if( bodyStatement->kind == ast::Node::Kind::AssignmentStatement ) {
-									ast::nodes::AssignStatement& assignStatement = static_cast<ast::nodes::AssignStatement&>( *bodyStatement );
-									if( assignStatement.target && assignStatement.target->kind == ast::Node::Kind::MemberAccessExpression ) {
-										ast::nodes::MemberAccessExpression& memberExpression = static_cast<ast::nodes::MemberAccessExpression&>( *assignStatement.target );
-										if( memberExpression.object && memberExpression.object->kind == ast::Node::Kind::SelfExpression ) {
-											initializedFieldNames.insert( memberExpression.member );
-										}
-									}
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::IfStatement ) {
-									ast::nodes::IfStatement& ifStatement = static_cast<ast::nodes::IfStatement&>( *bodyStatement );
-									statementStack.push_back( &ifStatement.thenBody );
-									if( ifStatement.elseBody.empty() == false ) {
-										statementStack.push_back( &ifStatement.elseBody );
-									}
-									for( std::pair<ast::nodes::ExpressionSharedPointer, std::vector<ast::nodes::StatementSharedPointer>>& elifBranch : ifStatement.elifBranches ) {
-										statementStack.push_back( &elifBranch.second );
-									}
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::ForStatement ) {
-									ast::nodes::ForStatement& forStatement = static_cast<ast::nodes::ForStatement&>( *bodyStatement );
-									statementStack.push_back( &forStatement.body );
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::WhileStatement ) {
-									ast::nodes::WhileStatement& whileStatement = static_cast<ast::nodes::WhileStatement&>( *bodyStatement );
-									statementStack.push_back( &whileStatement.body );
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::TryCatchStatement ) {
-									ast::nodes::TryCatchStatement& tryCatchStatement = static_cast<ast::nodes::TryCatchStatement&>( *bodyStatement );
-									statementStack.push_back( &tryCatchStatement.tryBody );
-									if( tryCatchStatement.finallyBody.empty() == false ) {
-										statementStack.push_back( &tryCatchStatement.finallyBody );
-									}
-									for( ast::nodes::ExceptionClause& exceptionClause : tryCatchStatement.exceptionClauses ) {
-										statementStack.push_back( &exceptionClause.body );
-									}
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::BlockStatement ) {
-									ast::nodes::BlockStatement& blockStatement = static_cast<ast::nodes::BlockStatement&>( *bodyStatement );
-									statementStack.push_back( &blockStatement.statements );
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::UnsafeBlock ) {
-									ast::nodes::UnsafeBlockStatement& unsafeBlockStatement = static_cast<ast::nodes::UnsafeBlockStatement&>( *bodyStatement );
-									statementStack.push_back( &unsafeBlockStatement.body );
-								}
-								else if( bodyStatement->kind == ast::Node::Kind::MatchStatement ) {
-									ast::nodes::MatchStatement& matchStatement = static_cast<ast::nodes::MatchStatement&>( *bodyStatement );
-									for( ast::nodes::MatchArmNodeSharedPointer& matchArm : matchStatement.arms ) {
-										statementStack.push_back( &matchArm->body );
-									}
-								}
-							}
-						}
+						this->collectConstructorInitializedFields( constructorFunction, initializedFieldNames );
 					}
 				}
 			}
@@ -2050,6 +2508,12 @@ namespace uranite::semantic {
 					this->diagnostic.error( methodDeclaration->source, methodVisibilityErrorMessage );
 				}
 			}
+			if( methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
+				ast::nodes::FunctionDeclaration& promotionMethod = static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration );
+				if( promotionMethod.name != declaration.name ) {
+					this->validateConstructorPromotion( promotionMethod );
+				}
+			}
 			std::vector<std::pair<std::string, TypeSharedPointer>> savedClassGenericsForStatic;
 			if( methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration &&
 				static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration ).isStatic ) {
@@ -2088,17 +2552,45 @@ namespace uranite::semantic {
 				}
 				std::vector<TypeSharedPointer> methodParameterTypes;
 				std::vector<std::string> methodParameterNames;
+				std::vector<std::string> methodKeywordOnlyNames;
+				std::vector<TypeSharedPointer> methodKeywordOnlyTypes;
 				size_t methodRequiredParamCount = 0;
+				int methodVariadicIndex = -1;
+				int methodKeywordIndex = -1;
+				bool methodSeenVariadic = false;
+				TypeSharedPointer methodVariadicElementType = nullptr;
+				TypeSharedPointer methodKeywordValueType = nullptr;
 				for( ast::nodes::FunctionParameterSharedPointer& parameter : functionMethod.parameters ) {
 					if( parameter->isSelf ) {
 						continue;
 					}
 					TypeSharedPointer parameterType = this->resolveType( parameter->type );
-					methodParameterTypes.push_back( parameterType ? parameterType : this->typeRegistry.getError() );
-					methodParameterNames.push_back( parameter->name );
-					if( parameter->defaultValue == nullptr && parameter->isVariadic == false && parameter->isKeyword == false ) {
-						methodRequiredParamCount++;
+					if( parameter->isVariadic ) {
+						methodSeenVariadic = true;
+						TypeSharedPointer elementType = parameterType;
+						if( parameterType && parameterType->kind == Type::Kind::Array ) {
+							elementType = std::static_pointer_cast<ArrayType>( parameterType )->elementType;
+						}
+						methodVariadicElementType = elementType ? elementType : this->typeRegistry.getError();
+						methodVariadicIndex = static_cast<int>( methodParameterTypes.size() );
+						methodParameterTypes.push_back( this->monomorphizeGenericType( qualname::classes::args::Name, { methodVariadicElementType }, parameter->source ) );
 					}
+					else if( parameter->isKeyword ) {
+						methodKeywordValueType = parameterType ? parameterType : this->typeRegistry.getError();
+						methodKeywordIndex = static_cast<int>( methodParameterTypes.size() );
+						methodParameterTypes.push_back( this->monomorphizeGenericType( qualname::classes::kwargs::Name, { methodKeywordValueType }, parameter->source ) );
+					}
+					else {
+						methodParameterTypes.push_back( parameterType ? parameterType : this->typeRegistry.getError() );
+						if( methodSeenVariadic && parameter->defaultValue ) {
+							methodKeywordOnlyNames.push_back( parameter->name );
+							methodKeywordOnlyTypes.push_back( parameterType ? parameterType : this->typeRegistry.getError() );
+						}
+						if( parameter->defaultValue == nullptr ) {
+							methodRequiredParamCount++;
+						}
+					}
+					methodParameterNames.push_back( parameter->name );
 				}
 				TypeSharedPointer methodReturnType = functionMethod.returnType ? this->resolveType( functionMethod.returnType ) : this->typeRegistry.getVoid();
 				TypeSharedPointer methodFunctionType = this->typeRegistry.makeFunction( methodParameterTypes, methodReturnType );
@@ -2106,6 +2598,12 @@ namespace uranite::semantic {
 				methodFuncTypeCast->parameterNames = std::move( methodParameterNames );
 				methodFuncTypeCast->requiredParameterCount = methodRequiredParamCount;
 				methodFuncTypeCast->genericParameterNames = std::move( reresMethodGenericNames );
+				methodFuncTypeCast->variadicParameterIndex = methodVariadicIndex;
+				methodFuncTypeCast->keywordParameterIndex = methodKeywordIndex;
+				methodFuncTypeCast->variadicElementType = methodVariadicElementType;
+				methodFuncTypeCast->keywordValueType = methodKeywordValueType;
+				methodFuncTypeCast->keywordOnlyParamNames = std::move( methodKeywordOnlyNames );
+				methodFuncTypeCast->keywordOnlyParamTypes = std::move( methodKeywordOnlyTypes );
 				for( const std::string& genericName : methodFuncTypeCast->genericParameterNames ) {
 					this->typeRegistry.unregisterType( genericName );
 				}
@@ -2117,6 +2615,7 @@ namespace uranite::semantic {
 				methodInformation.isOverride = functionMethod.isOverride;
 				methodInformation.isStatic = functionMethod.isStatic;
 				methodInformation.isFinal = functionMethod.isFinal;
+				methodInformation.isNative = functionMethod.isNative;
 				methodInformation.isProperty = functionMethod.isProperty;
 				methodInformation.virtualTableIndex = -1;
 				if( functionMethod.isOverride && classType->baseClass && classType->baseClass->kind == Type::Kind::Class ) {
@@ -2220,9 +2719,159 @@ namespace uranite::semantic {
 		this->currentGenericParameterNames = savedCurrentGenericParams;
 	}
 	
+	bool Analyzer::promotedFieldConflicts( const ClassTypeSharedPointer& classType, const std::string& fieldName ) {
+		if( classType == nullptr ) {
+			return false;
+		}
+		if( classType->findField( fieldName ) != nullptr ) {
+			return true;
+		}
+		TypeSharedPointer ancestor = classType->baseClass;
+		while( ancestor != nullptr && ancestor->kind == Type::Kind::Class ) {
+			ClassTypeSharedPointer ancestorClass = std::static_pointer_cast<ClassType>( ancestor );
+			if( ancestorClass->findField( fieldName ) != nullptr ) {
+				return true;
+			}
+			ancestor = ancestorClass->baseClass;
+		}
+		return false;
+	}
+	
+	void Analyzer::validateConstructorPromotion( ast::nodes::FunctionDeclaration& declaration ) {
+		for( ast::nodes::FunctionParameterSharedPointer& parameter : declaration.parameters ) {
+			if( parameter->isProperty == false ) {
+				continue;
+			}
+			std::string promotionErrorMessage = fmt::format(
+				"constructor promotion is not allowed in method \"{}\"; promotion is only allowed in constructor parameters",
+				declaration.name
+			);
+			this->diagnostic.error( parameter->source, promotionErrorMessage );
+		}
+	}
+	
+	void Analyzer::validatePropertyDeclaration( ast::nodes::FunctionDeclaration& declaration ) {
+		for( ast::nodes::FunctionParameterSharedPointer& parameter : declaration.parameters ) {
+			if( parameter->isSelf ) {
+				continue;
+			}
+			std::string propertyParameterErrorMessage = fmt::format(
+				"property \"{}\" must not declare parameters; properties are accessed without parentheses",
+				declaration.name
+			);
+			this->diagnostic.error( parameter->source, propertyParameterErrorMessage );
+		}
+	}
+	
+	void Analyzer::rejectPropertyAssignment( ast::nodes::MemberAccessExpression& expression ) {
+		if( this->isAnalyzingAssignTarget_ == false ) {
+			return;
+		}
+		std::string propertyAssignmentErrorMessage = fmt::format(
+			"cannot assign to property \"{}\"; properties are read-only",
+			expression.member
+		);
+		this->diagnostic.error( expression.source, propertyAssignmentErrorMessage );
+	}
+	
+	bool Analyzer::rejectPropertyCall( const MethodInfo& methodInformation, const std::string& methodName, const lookup::SourceSharedPointer& source ) {
+		if( methodInformation.isProperty == false ) {
+			return false;
+		}
+		std::string propertyCallErrorMessage = fmt::format(
+			"property \"{}\" cannot be called; access it without parentheses as \".{}\"",
+			methodName, methodName
+		);
+		this->diagnostic.error( source, propertyCallErrorMessage );
+		return true;
+	}
+	
+	void Analyzer::collectConstructorInitializedFields( ast::nodes::FunctionDeclaration& constructor, std::unordered_set<std::string>& initializedFieldNames ) {
+		for( ast::nodes::FunctionParameterSharedPointer& parameter : constructor.parameters ) {
+			if( parameter->isProperty ) {
+				initializedFieldNames.insert( parameter->name );
+			}
+		}
+		std::vector<std::vector<ast::nodes::StatementSharedPointer>*> statementStack;
+		statementStack.push_back( &constructor.body );
+		while( statementStack.empty() == false ) {
+			std::vector<ast::nodes::StatementSharedPointer>* currentStatements = statementStack.back();
+			statementStack.pop_back();
+			for( ast::nodes::StatementSharedPointer& bodyStatement : *currentStatements ) {
+				if( bodyStatement == nullptr ) {
+					continue;
+				}
+				if( bodyStatement->kind == ast::Node::Kind::AssignmentStatement ) {
+					ast::nodes::AssignStatement& assignStatement = static_cast<ast::nodes::AssignStatement&>( *bodyStatement );
+					if( assignStatement.target && assignStatement.target->kind == ast::Node::Kind::MemberAccessExpression ) {
+						ast::nodes::MemberAccessExpression& memberExpression = static_cast<ast::nodes::MemberAccessExpression&>( *assignStatement.target );
+						if( memberExpression.object && memberExpression.object->kind == ast::Node::Kind::SelfExpression ) {
+							initializedFieldNames.insert( memberExpression.member );
+						}
+					}
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::IfStatement ) {
+					ast::nodes::IfStatement& ifStatement = static_cast<ast::nodes::IfStatement&>( *bodyStatement );
+					statementStack.push_back( &ifStatement.thenBody );
+					if( ifStatement.elseBody.empty() == false ) {
+						statementStack.push_back( &ifStatement.elseBody );
+					}
+					for( std::pair<ast::nodes::ExpressionSharedPointer, std::vector<ast::nodes::StatementSharedPointer>>& elifBranch : ifStatement.elifBranches ) {
+						statementStack.push_back( &elifBranch.second );
+					}
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::ForStatement ) {
+					ast::nodes::ForStatement& forStatement = static_cast<ast::nodes::ForStatement&>( *bodyStatement );
+					statementStack.push_back( &forStatement.body );
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::WhileStatement ) {
+					ast::nodes::WhileStatement& whileStatement = static_cast<ast::nodes::WhileStatement&>( *bodyStatement );
+					statementStack.push_back( &whileStatement.body );
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::TryCatchStatement ) {
+					ast::nodes::TryCatchStatement& tryCatchStatement = static_cast<ast::nodes::TryCatchStatement&>( *bodyStatement );
+					statementStack.push_back( &tryCatchStatement.tryBody );
+					if( tryCatchStatement.finallyBody.empty() == false ) {
+						statementStack.push_back( &tryCatchStatement.finallyBody );
+					}
+					for( ast::nodes::ExceptionClause& exceptionClause : tryCatchStatement.exceptionClauses ) {
+						statementStack.push_back( &exceptionClause.body );
+					}
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::BlockStatement ) {
+					ast::nodes::BlockStatement& blockStatement = static_cast<ast::nodes::BlockStatement&>( *bodyStatement );
+					statementStack.push_back( &blockStatement.statements );
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::UnsafeBlock ) {
+					ast::nodes::UnsafeBlockStatement& unsafeBlockStatement = static_cast<ast::nodes::UnsafeBlockStatement&>( *bodyStatement );
+					statementStack.push_back( &unsafeBlockStatement.body );
+				}
+				else if( bodyStatement->kind == ast::Node::Kind::MatchStatement ) {
+					ast::nodes::MatchStatement& matchStatement = static_cast<ast::nodes::MatchStatement&>( *bodyStatement );
+					for( ast::nodes::MatchArmNodeSharedPointer& matchArm : matchStatement.arms ) {
+						statementStack.push_back( &matchArm->body );
+					}
+				}
+			}
+		}
+	}
+	
 	void Analyzer::analyzeDeclaration( ast::nodes::DeclarationSharedPointer& declaration ) {
 		if( declaration == nullptr ) {
 			return;
+		}
+		std::unordered_map<std::string, std::unordered_set<std::string>> savedImportOrigins = this->currentImportOrigins_;
+		std::string savedSourceFile = this->currentSourceFile_;
+		if( declaration->source != nullptr ) {
+			this->currentSourceFile_ = declaration->source->filename;
+			std::unordered_map<std::string, ModuleImportScope>::iterator importScopeIterator =
+				this->moduleImportScopes_.find( this->currentSourceFile_ );
+			if( importScopeIterator != this->moduleImportScopes_.end() ) {
+				this->currentImportOrigins_ = importScopeIterator->second.origins;
+			}
+			else {
+				this->currentImportOrigins_.clear();
+			}
 		}
 		switch( declaration->kind ) {
 			case ast::Node::Kind::ClassDeclaration:
@@ -2253,6 +2902,7 @@ namespace uranite::semantic {
 				break;
 			case ast::Node::Kind::ConstantDeclaration: {
 				ast::nodes::ConstantDeclaration& constDecl = static_cast<ast::nodes::ConstantDeclaration&>( *declaration );
+				this->validateReservedMetadataName( constDecl.name, constDecl.source );
 				TypeSharedPointer constType = constDecl.type ? this->resolveType( constDecl.type ) : nullptr;
 				if( constDecl.initializer ) {
 					this->analyzeExpression( constDecl.initializer );
@@ -2270,9 +2920,12 @@ namespace uranite::semantic {
 			default:
 				break;
 		}
+		this->currentImportOrigins_ = savedImportOrigins;
+		this->currentSourceFile_ = savedSourceFile;
 	}
 	
 	void Analyzer::analyzeEnumDeclaration( ast::nodes::EnumDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		EnumTypeSharedPointer enumType = std::dynamic_pointer_cast<EnumType>( this->typeRegistry.lookupType( declaration.name ) );
 		if( enumType == nullptr ) {
 			return;
@@ -2297,11 +2950,19 @@ namespace uranite::semantic {
 			}
 		}
 		enumType->variants.clear();
-		int variantDiscriminant = 0;
+		int64_t variantDiscriminant = 0;
 		for( ast::nodes::EnumVariantSharedPointer& variant : declaration.variants ) {
+			this->validateReservedMetadataName( variant->name, variant->source );
 			EnumVariantInfo variantInformation;
 			variantInformation.name = variant->name;
-			variantInformation.discriminant = variantDiscriminant++;
+			int64_t explicitVariantValue = 0;
+			if( variant->backedValue != nullptr && common::evaluateEnumBackedValue( variant->backedValue, explicitVariantValue ) ) {
+				variantInformation.discriminant = explicitVariantValue;
+			}
+			else {
+				variantInformation.discriminant = variantDiscriminant;
+			}
+			variantDiscriminant = variantInformation.discriminant + 1;
 			for( ast::nodes::TypeNodeSharedPointer& associatedTypeNode : variant->associatedTypes ) {
 				variantInformation.associatedTypes.push_back( this->resolveType( associatedTypeNode ) );
 			}
@@ -2356,6 +3017,14 @@ namespace uranite::semantic {
 				this->diagnostic.error( enumFunctionDeclaration.source, abstractEnumMethodErrorMessage );
 				continue;
 			}
+			for( ast::nodes::FunctionParameterSharedPointer& enumParameter : enumFunctionDeclaration.parameters ) {
+				if( enumParameter->isProperty ) {
+					this->diagnostic.error(
+						enumParameter->source,
+						fmt::format( "constructor promotion is not allowed in enum method \"{}\"", enumFunctionDeclaration.name )
+					);
+				}
+			}
 			std::vector<TypeSharedPointer> enumMethodParameterTypes;
 			std::vector<std::string> enumMethodParameterNames;
 			for( ast::nodes::FunctionParameterSharedPointer& enumParameter : enumFunctionDeclaration.parameters ) {
@@ -2382,6 +3051,27 @@ namespace uranite::semantic {
 			enumMethodInformation.type = enumMethodFunctionType;
 			enumType->methods.push_back( enumMethodInformation );
 		}
+		// Analyze enum and variant method bodies only after every method has
+		// been registered, mirroring analyzeClassDeclaration. The Class scope
+		// gives "self" the Enum type so member access and return checks work.
+		this->pushScope( Scope::Kind::Class );
+		this->currentScope->classType = enumType;
+		for( ast::nodes::EnumVariantSharedPointer& variant : declaration.variants ) {
+			if( variant == nullptr ) {
+				continue;
+			}
+			for( ast::nodes::DeclarationSharedPointer& variantMethodNode : variant->methods ) {
+				if( variantMethodNode != nullptr && variantMethodNode->kind == ast::Node::Kind::FunctionDeclaration ) {
+					this->analyzeDeclaration( variantMethodNode );
+				}
+			}
+		}
+		for( ast::nodes::DeclarationSharedPointer& enumMethodNode : declaration.methods ) {
+			if( enumMethodNode != nullptr && enumMethodNode->kind == ast::Node::Kind::FunctionDeclaration ) {
+				this->analyzeDeclaration( enumMethodNode );
+			}
+		}
+		this->popScope();
 		for( EnumVariantInfo& variantInformation : enumType->variants ) {
 			for( MethodInfo& variantMethodInformation : variantInformation.methods ) {
 				bool hasEnumLevelMethod = false;
@@ -2467,6 +3157,39 @@ namespace uranite::semantic {
 				ast::nodes::CastExpression& castExpression = static_cast<ast::nodes::CastExpression&>( *expression );
 				this->analyzeExpression( castExpression.expression );
 				expressionType = this->resolveType( castExpression.targetType );
+				TypeSharedPointer castSourceType = castExpression.expression != nullptr ? castExpression.expression->semanticType : nullptr;
+				if( expressionType != nullptr && castSourceType != nullptr &&
+					expressionType->isError() == false && castSourceType->isError() == false ) {
+					bool targetIsCallable = ( expressionType->kind == Type::Kind::Callable );
+					bool sourceIsCallable = ( castSourceType->kind == Type::Kind::Callable );
+					bool targetIsFunction = ( expressionType->kind == Type::Kind::Function );
+					bool sourceIsNone = ( castSourceType->kind == Type::Kind::None );
+					bool sourceIsLambda = ( castExpression.expression->kind == ast::Node::Kind::LambdaExpression );
+					bool sourceIsFunctionSymbol = false;
+					if( castExpression.expression->kind == ast::Node::Kind::IdentifierExpression ) {
+						ast::nodes::IdentifierExpression& castIdentifier = static_cast<ast::nodes::IdentifierExpression&>( *castExpression.expression );
+						if( castIdentifier.resolvedSymbol != nullptr &&
+							castIdentifier.resolvedSymbol->kind == Symbol::Kind::Function &&
+							castIdentifier.resolvedSymbol->typeref != nullptr &&
+							castIdentifier.resolvedSymbol->typeref->kind == Type::Kind::Function &&
+							std::static_pointer_cast<FunctionType>( castIdentifier.resolvedSymbol->typeref )->isExtern == false ) {
+							sourceIsFunctionSymbol = true;
+						}
+					}
+					bool callableNarrowingAllowed = false;
+					if( targetIsCallable && sourceIsCallable == false ) {
+						callableNarrowingAllowed = this->isCallableNarrowingCompatible( castSourceType, expressionType );
+					}
+					if( targetIsCallable && sourceIsCallable == false && sourceIsNone == false &&
+						sourceIsLambda == false && sourceIsFunctionSymbol == false && callableNarrowingAllowed == false ) {
+						std::string callableCastErrorMessage = fmt::format( "cannot cast value of type \"{}\" to Callable \"{}\": only compile-time function symbols, lambdas, method references, and None can convert to Callable", castSourceType->toString(), expressionType->toString() );
+						this->diagnostic.error( castExpression.source, callableCastErrorMessage );
+					}
+					else if( sourceIsCallable && targetIsFunction ) {
+						std::string functionCastErrorMessage = fmt::format( "cannot cast Callable \"{}\" to function type \"{}\": a closure cell is not a raw function pointer", castSourceType->toString(), expressionType->toString() );
+						this->diagnostic.error( castExpression.source, functionCastErrorMessage );
+					}
+				}
 				break;
 			}
 			case ast::Node::Kind::CharLiteral: {
@@ -2570,9 +3293,20 @@ namespace uranite::semantic {
 				ast::nodes::MapLiteralExpression& mapLiteral = static_cast<ast::nodes::MapLiteralExpression&>( *expression );
 				TypeSharedPointer keyType;
 				TypeSharedPointer valueType;
+				TypeSharedPointer hintedValueType;
+				if( this->expectedTypeHint != nullptr && this->expectedTypeHint->kind == Type::Kind::Class ) {
+					ClassTypeSharedPointer hintedClassType = std::dynamic_pointer_cast<ClassType>( this->expectedTypeHint );
+					if( hintedClassType != nullptr && hintedClassType->typeSubstitutions.count( "V" ) > 0 ) {
+						hintedValueType = hintedClassType->typeSubstitutions.at( "V" );
+					}
+				}
 				for( std::pair<ast::nodes::ExpressionSharedPointer, ast::nodes::ExpressionSharedPointer>& entry : mapLiteral.entries ) {
 					TypeSharedPointer entryKeyType = this->analyzeExpression( entry.first );
 					TypeSharedPointer entryValueType = this->analyzeExpression( entry.second );
+					if( valueType == nullptr && hintedValueType != nullptr && entryValueType != nullptr &&
+						this->isCallableSymbolAssignable( hintedValueType, entry.second, entryValueType ) ) {
+						entryValueType = hintedValueType;
+					}
 					if( keyType == nullptr && entryKeyType != nullptr && entryKeyType->isError() == false ) {
 						keyType = entryKeyType;
 					}
@@ -2759,6 +3493,22 @@ namespace uranite::semantic {
 				}
 				else {
 					expressionType = currentClassType->baseClass;
+				}
+				break;
+			}
+			case ast::Node::Kind::RegexLiteral: {
+				ast::nodes::RegexLiteralExpression& regexLiteral = static_cast<ast::nodes::RegexLiteralExpression&>( *expression );
+				validateRegexLiteralPattern( regexLiteral.pattern, regexLiteral.flags, expression->source, this->diagnostic );
+				TypeSharedPointer regexpClassType = this->typeRegistry.lookupType( qualname::classes::regexp::Qualified );
+				if( regexpClassType == nullptr ) {
+					regexpClassType = this->typeRegistry.lookupType( qualname::classes::regexp::Name );
+				}
+				if( regexpClassType == nullptr ) {
+					this->diagnostic.error( expression->source, "regex literal requires type \"uranite.regexp.regexp.RegExp\"; import it with \"from uranite.regexp.regexp import RegExp\"" );
+					expressionType = this->typeRegistry.getError();
+				}
+				else {
+					expressionType = regexpClassType;
 				}
 				break;
 			}
@@ -3045,6 +3795,13 @@ namespace uranite::semantic {
 	}
 	
 	void Analyzer::analyzeFunctionDeclaration( ast::nodes::FunctionDeclaration& declaration ) {
+		if( this->currentScope->classType == nullptr ) {
+			this->validateConstructorPromotion( declaration );
+		}
+		this->validateReservedMetadataName( declaration.name, declaration.source );
+		if( declaration.isProperty ) {
+			this->validatePropertyDeclaration( declaration );
+		}
 		std::unordered_set<std::string> savedCurrentGenericParams = this->currentGenericParameterNames;
 		for( ast::nodes::GenericParameterSharedPointer& gp : declaration.genericParameters ) {
 			this->currentGenericParameterNames.insert( gp->name );
@@ -3218,8 +3975,23 @@ namespace uranite::semantic {
 		this->currentScope->define( declaration.name, functionSymbol );
 		this->pushScope( Scope::Kind::Function );
 		bool savedUserCodeStatus = this->isInUserCode_;
-		if( this->userSourceFile_.empty() == false && declaration.source != nullptr ) {
-			this->isInUserCode_ = ( declaration.source->pathname == this->userSourceFile_ || declaration.source->filename == this->userSourceFile_ );
+		std::unordered_set<std::string> savedImportedIdentifiers = this->userImportedIdentifiers_;
+		std::unordered_map<std::string, std::unordered_set<std::string>> savedImportOrigins = this->currentImportOrigins_;
+		std::string savedSourceFile = this->currentSourceFile_;
+		if( declaration.source != nullptr ) {
+			this->currentSourceFile_ = declaration.source->filename;
+			std::unordered_map<std::string, ModuleImportScope>::iterator importScopeIterator =
+				this->moduleImportScopes_.find( this->currentSourceFile_ );
+			if( importScopeIterator != this->moduleImportScopes_.end() ) {
+				this->isInUserCode_ = true;
+				this->userImportedIdentifiers_ = importScopeIterator->second.identifiers;
+				this->currentImportOrigins_ = importScopeIterator->second.origins;
+			}
+			else {
+				this->isInUserCode_ = false;
+				this->userImportedIdentifiers_.clear();
+				this->currentImportOrigins_.clear();
+			}
 		}
 		TypeSharedPointer bodyReturnType = returnType;
 		if( declaration.isAsync && returnType->kind == Type::Kind::Future ) {
@@ -3322,6 +4094,9 @@ namespace uranite::semantic {
 		this->currentReturnType = nullptr;
 		this->isInsideAsyncFunction = savedAsyncStatus;
 		this->isInUserCode_ = savedUserCodeStatus;
+		this->userImportedIdentifiers_ = savedImportedIdentifiers;
+		this->currentImportOrigins_ = savedImportOrigins;
+		this->currentSourceFile_ = savedSourceFile;
 		this->currentExceptionTypes = savedRaisesTypes;
 		for( const std::pair<std::string, TypeSharedPointer>& saved : savedFunctionGenericTypes ) {
 			if( saved.second != nullptr ) {
@@ -3338,8 +4113,7 @@ namespace uranite::semantic {
 		TypeSharedPointer typeFromRegistry = this->typeRegistry.lookupType( expression.name );
 		if( typeFromRegistry ) {
 			if( this->isInUserCode_ && this->userImportedIdentifiers_.empty() == false && this->userImportedIdentifiers_.count( expression.name ) == 0 ) {
-				std::string importErrorMessage = fmt::format( "undefined type \"{}\"", expression.name );
-				this->diagnostic.error( expression.source, importErrorMessage );
+				this->diagnostic.emit( diagnostic::Level::NameError, expression.source, fmt::format( "undefined type \"{}\"", expression.name ) );
 				return this->typeRegistry.getError();
 			}
 			if( expression.typeArguments.empty() == false ) {
@@ -3352,16 +4126,15 @@ namespace uranite::semantic {
 			}
 			return typeFromRegistry;
 		}
-		SymbolSharedPointer variableSymbol = this->currentScope->lookup( expression.name );
+		std::vector<SymbolSharedPointer> variableCandidates = this->preferLocalModuleSymbols( expression.name, this->currentScope->lookupAll( expression.name ) );
+		SymbolSharedPointer variableSymbol = variableCandidates.empty() ? nullptr : variableCandidates[0];
 		if( variableSymbol == nullptr ) {
-			std::string undefinedErrorMessage = fmt::format( "undefined identifier \"{}\"", expression.name );
-			this->diagnostic.error( expression.source, undefinedErrorMessage );
+			this->diagnostic.emit( diagnostic::Level::NameError, expression.source, fmt::format( "undefined identifier \"{}\"", expression.name ) );
 			return this->typeRegistry.getError();
 		}
 		if( this->isInUserCode_ && this->userImportedIdentifiers_.empty() == false && this->userImportedIdentifiers_.count( expression.name ) == 0 ) {
-			if( variableSymbol->source != nullptr && variableSymbol->source->pathname != this->userSourceFile_ && variableSymbol->source->filename != this->userSourceFile_ ) {
-				std::string importErrorMessage = fmt::format( "undefined identifier \"{}\"", expression.name );
-				this->diagnostic.error( expression.source, importErrorMessage );
+			if( variableSymbol->source != nullptr && variableSymbol->source->pathname != this->currentSourceFile_ && variableSymbol->source->filename != this->currentSourceFile_ ) {
+				this->diagnostic.emit( diagnostic::Level::NameError, expression.source, fmt::format( "undefined identifier \"{}\"", expression.name ) );
 				return this->typeRegistry.getError();
 			}
 		}
@@ -3375,7 +4148,146 @@ namespace uranite::semantic {
 			this->diagnostic.error( expression.source, uninitializedErrorMessage );
 		}
 		this->validateAccessControl( variableSymbol, expression.source );
+		if( variableSymbol->kind == Symbol::Kind::Function && variableSymbol->typeref != nullptr &&
+			variableSymbol->typeref->kind == Type::Kind::Function &&
+			std::static_pointer_cast<FunctionType>( variableSymbol->typeref )->isExtern == false &&
+			this->expectedTypeHint != nullptr && this->expectedTypeHint->kind == Type::Kind::Callable &&
+			this->isCallableSymbolAssignable( this->expectedTypeHint, nullptr, variableSymbol->typeref ) ) {
+			return this->expectedTypeHint;
+		}
 		return variableSymbol->typeref;
+	}
+	
+	bool Analyzer::isCallableNarrowingCompatible( const TypeSharedPointer& sourceType, const TypeSharedPointer& targetType ) {
+		if( sourceType == nullptr || targetType == nullptr || targetType->kind != Type::Kind::Callable ) {
+			return false;
+		}
+		if( sourceType->kind == Type::Kind::Callable ) {
+			return this->typeRegistry.isAssignable( targetType, sourceType );
+		}
+		if( sourceType->kind == Type::Kind::Union ) {
+			UnionTypeSharedPointer unionType = std::dynamic_pointer_cast<UnionType>( sourceType );
+			if( unionType == nullptr ) {
+				return false;
+			}
+			for( const TypeSharedPointer& memberType : unionType->types ) {
+				if( this->isCallableNarrowingCompatible( memberType, targetType ) ) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if( sourceType->kind == Type::Kind::Optional ) {
+			OptionalTypeSharedPointer optionalType = std::dynamic_pointer_cast<OptionalType>( sourceType );
+			if( optionalType == nullptr ) {
+				return false;
+			}
+			return this->isCallableNarrowingCompatible( optionalType->inner, targetType );
+		}
+		return false;
+	}
+	
+	bool Analyzer::isForbiddenImplicitCallableNarrowing( const TypeSharedPointer& expectedType, const TypeSharedPointer& actualType ) {
+		if( expectedType == nullptr || actualType == nullptr ) {
+			return false;
+		}
+		if( expectedType->kind != Type::Kind::Callable ) {
+			return false;
+		}
+		return actualType->kind == Type::Kind::Optional || actualType->kind == Type::Kind::Union;
+	}
+	
+	bool Analyzer::isExpectedTypeCompatibleWithArgument( const TypeSharedPointer& expectedType, const ast::nodes::ExpressionSharedPointer& argumentExpression, const TypeSharedPointer& actualType ) {
+		if( this->isForbiddenImplicitCallableNarrowing( expectedType, actualType ) ) {
+			return false;
+		}
+		if( expectedType == nullptr || actualType == nullptr ) {
+			return false;
+		}
+		if( this->typeRegistry.isAssignable( expectedType, actualType ) ) {
+			return true;
+		}
+		return this->isCallableSymbolAssignable( expectedType, argumentExpression, actualType );
+	}
+	
+	bool Analyzer::isRejectedCallableConversion( const TypeSharedPointer& targetType, const ast::nodes::ExpressionSharedPointer& valueExpression, const TypeSharedPointer& valueType ) {
+		if( targetType == nullptr || valueType == nullptr || valueExpression == nullptr ) {
+			return false;
+		}
+		if( targetType->kind != Type::Kind::Callable ) {
+			return false;
+		}
+		if( valueType->kind == Type::Kind::Union || valueType->kind == Type::Kind::Optional ) {
+			return true;
+		}
+		if( valueType->kind != Type::Kind::Function ) {
+			return false;
+		}
+		if( valueExpression->kind == ast::Node::Kind::LambdaExpression ) {
+			return false;
+		}
+		if( valueExpression->kind == ast::Node::Kind::IdentifierExpression ) {
+			ast::nodes::IdentifierExpression& identifierExpression = static_cast<ast::nodes::IdentifierExpression&>( *valueExpression );
+			if( identifierExpression.resolvedSymbol != nullptr &&
+				identifierExpression.resolvedSymbol->kind == Symbol::Kind::Function &&
+				identifierExpression.resolvedSymbol->typeref != nullptr &&
+				identifierExpression.resolvedSymbol->typeref->kind == Type::Kind::Function &&
+				std::static_pointer_cast<FunctionType>( identifierExpression.resolvedSymbol->typeref )->isExtern == false ) {
+				return false;
+			}
+		}
+		return true;
+	}
+	
+	bool Analyzer::isCallableSymbolAssignable( const TypeSharedPointer& targetType, const ast::nodes::ExpressionSharedPointer& valueExpression, const TypeSharedPointer& valueType ) {
+		if( targetType == nullptr || valueType == nullptr ) {
+			return false;
+		}
+		if( targetType->kind == Type::Kind::Union ) {
+			UnionTypeSharedPointer unionTargetType = std::dynamic_pointer_cast<UnionType>( targetType );
+			if( unionTargetType == nullptr ) {
+				return false;
+			}
+			for( TypeSharedPointer& memberType : unionTargetType->types ) {
+				if( this->isCallableSymbolAssignable( memberType, valueExpression, valueType ) ) {
+					return true;
+				}
+			}
+			return false;
+		}
+		if( targetType->kind == Type::Kind::Optional ) {
+			OptionalTypeSharedPointer optionalTargetType = std::dynamic_pointer_cast<OptionalType>( targetType );
+			if( optionalTargetType == nullptr ) {
+				return false;
+			}
+			return this->isCallableSymbolAssignable( optionalTargetType->inner, valueExpression, valueType );
+		}
+		if( targetType->kind != Type::Kind::Callable ) {
+			return false;
+		}
+		if( valueType->kind == Type::Kind::Callable ) {
+			return this->typeRegistry.isAssignable( targetType, valueType );
+		}
+		if( valueType->kind != Type::Kind::Function ) {
+			return false;
+		}
+		if( valueExpression != nullptr && this->isRejectedCallableConversion( targetType, valueExpression, valueType ) ) {
+			return false;
+		}
+		CallableTypeSharedPointer targetCallableType = std::dynamic_pointer_cast<CallableType>( targetType );
+		FunctionTypeSharedPointer sourceFunctionType = std::dynamic_pointer_cast<FunctionType>( valueType );
+		if( targetCallableType == nullptr || sourceFunctionType == nullptr || sourceFunctionType->isExtern ) {
+			return false;
+		}
+		if( targetCallableType->parameterTypes.size() != sourceFunctionType->parameterTypes.size() ) {
+			return false;
+		}
+		for( size_t parameterIndex = 0; parameterIndex < targetCallableType->parameterTypes.size(); parameterIndex++ ) {
+			if( this->typeRegistry.isAssignable( targetCallableType->parameterTypes[parameterIndex],sourceFunctionType->parameterTypes[parameterIndex] ) == false ) {
+				return false;
+			}
+		}
+		return this->typeRegistry.isAssignable( targetCallableType->returnType,sourceFunctionType->returnType );
 	}
 	
 	void Analyzer::analyzeIfStatement( ast::nodes::IfStatement& statement ) {
@@ -3420,6 +4332,9 @@ namespace uranite::semantic {
 		this->pushScope( Scope::Kind::Class );
 		this->currentScope->classType = targetType;
 		for( ast::nodes::DeclarationSharedPointer& methodDeclaration : declaration.methods ) {
+			if( methodDeclaration != nullptr && methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
+				this->validateConstructorPromotion( static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration ) );
+			}
 			this->analyzeDeclaration( methodDeclaration );
 		}
 		this->popScope();
@@ -3554,6 +4469,7 @@ namespace uranite::semantic {
 	}
 	
 	void Analyzer::analyzeInterfaceDeclaration( ast::nodes::InterfaceDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		InterfaceTypeSharedPointer interfaceType = std::dynamic_pointer_cast<InterfaceType>( this->typeRegistry.lookupType( declaration.name ) );
 		if( interfaceType == nullptr ) {
 			return;
@@ -3597,6 +4513,9 @@ namespace uranite::semantic {
 		this->pushScope( Scope::Kind::Class );
 		this->currentScope->classType = interfaceType;
 		for( ast::nodes::DeclarationSharedPointer& methodDeclaration : declaration.methods ) {
+			if( methodDeclaration != nullptr && methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
+				this->validateConstructorPromotion( static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration ) );
+			}
 			this->analyzeDeclaration( methodDeclaration );
 			if( isAlreadyPreRegistered == false && methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
 				ast::nodes::FunctionDeclaration& functionDeclaration = static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration );
@@ -3645,6 +4564,166 @@ namespace uranite::semantic {
 		}
 	}
 	
+	bool Analyzer::isReservedMetadataName( const std::string& name ) const {
+		return name == qualname::fields::MetadataName
+			|| name == qualname::fields::MetadataPackage
+			|| name == qualname::fields::MetadataQualified;
+	}
+	
+	void Analyzer::validateReservedMetadataName( const std::string& name, const lookup::SourceSharedPointer& source ) {
+		if( this->isReservedMetadataName( name ) ) {
+			std::string reservedMetadataErrorMessage = fmt::format( "cannot declare \"{}\" because it is a reserved builtin metadata name", name );
+			this->diagnostic.error( source, reservedMetadataErrorMessage );
+		}
+	}
+	
+	TypeSharedPointer Analyzer::analyzeMetadataMemberAccess( ast::nodes::MemberAccessExpression& expression, TypeSharedPointer receiverType ) {
+		
+		TypeSharedPointer metadataType = receiverType;
+		bool metadataIsParent = expression.object->kind == ast::Node::Kind::ParentExpression;
+		bool metadataIsSelf = expression.object->kind == ast::Node::Kind::SelfExpression;
+		if( metadataIsParent ) {
+			ScopeSharedPointer currentSearchingScope = this->currentScope;
+			ClassTypeSharedPointer currentClassType = nullptr;
+			while( currentSearchingScope ) {
+				if( currentSearchingScope->classType ) {
+					currentClassType = std::static_pointer_cast<semantic::ClassType>( currentSearchingScope->classType );
+					break;
+				}
+				currentSearchingScope = currentSearchingScope->parent();
+			}
+			if( currentClassType == nullptr ) {
+				this->diagnostic.error( expression.source, "\"parent\" used outside of class context" );
+				return this->typeRegistry.getError();
+			}
+			if( currentClassType->baseClass == nullptr ) {
+				this->diagnostic.error( expression.source, "\"parent\" used in class with no base class" );
+				return this->typeRegistry.getError();
+			}
+			metadataType = currentClassType->baseClass;
+		}
+		else if( metadataIsSelf ) {
+			ScopeSharedPointer currentSearchingScope = this->currentScope;
+			while( currentSearchingScope ) {
+				if( currentSearchingScope->classType ) {
+					metadataType = currentSearchingScope->classType;
+					break;
+				}
+				currentSearchingScope = currentSearchingScope->parent();
+			}
+			if( metadataType == nullptr ) {
+				this->diagnostic.error( expression.source, "\"self\" used outside of class context" );
+				return this->typeRegistry.getError();
+			}
+		}
+		else if( metadataType != nullptr && metadataType->kind == Type::Kind::Optional ) {
+			OptionalTypeSharedPointer optionalType = std::static_pointer_cast<OptionalType>( metadataType );
+			metadataType = optionalType->inner;
+		}
+		std::string metadataName;
+		std::string metadataPackage;
+		std::string metadataQualified;
+		bool metadataResolved = false;
+		bool metadataIsDynamic = false;
+		if( metadataType != nullptr ) {
+			switch( metadataType->kind ) {
+				case Type::Kind::Class: {
+					ClassTypeSharedPointer classType = std::static_pointer_cast<ClassType>( metadataType );
+					ClassTypeSharedPointer entityType = classType;
+					if( classType->astDeclaration != nullptr ) {
+						ClassTypeSharedPointer baseClassType = std::dynamic_pointer_cast<ClassType>( this->typeRegistry.lookupType( classType->astDeclaration->name ) );
+						if( baseClassType != nullptr ) {
+							entityType = baseClassType;
+						}
+					}
+					metadataName = entityType->name;
+					metadataPackage = entityType->package;
+					metadataQualified = entityType->qualified;
+					metadataResolved = true;
+					metadataIsDynamic = metadataIsParent == false && entityType->isFinal == false;
+					if( metadataIsSelf ) {
+						metadataIsDynamic = entityType->isFinal == false;
+					}
+					break;
+				}
+				case Type::Kind::Struct: {
+					StructTypeSharedPointer structType = std::static_pointer_cast<StructType>( metadataType );
+					StructTypeSharedPointer entityType = structType;
+					if( structType->astDeclaration != nullptr ) {
+						StructTypeSharedPointer baseStructType = std::dynamic_pointer_cast<StructType>( this->typeRegistry.lookupType( structType->astDeclaration->name ) );
+						if( baseStructType != nullptr ) {
+							entityType = baseStructType;
+						}
+					}
+					metadataName = entityType->name;
+					metadataPackage = entityType->package;
+					metadataQualified = entityType->qualified;
+					metadataResolved = true;
+					break;
+				}
+				case Type::Kind::Enum: {
+					metadataName = metadataType->name;
+					metadataPackage = metadataType->package;
+					metadataQualified = metadataType->qualified;
+					metadataResolved = true;
+					break;
+				}
+				case Type::Kind::Interface: {
+					metadataName = metadataType->name;
+					metadataPackage = metadataType->package;
+					metadataQualified = metadataType->qualified;
+					metadataResolved = true;
+					metadataIsDynamic = metadataIsParent == false;
+					if( metadataIsSelf ) {
+						metadataIsDynamic = true;
+					}
+					break;
+				}
+				case Type::Kind::Trait: {
+					metadataName = metadataType->name;
+					metadataPackage = metadataType->package;
+					metadataQualified = metadataType->qualified;
+					metadataResolved = true;
+					break;
+				}
+				default: {
+					metadataResolved = false;
+					break;
+				}
+			}
+		}
+		if( metadataResolved == false ) {
+			std::string metadataErrorMessage = fmt::format( "metadata field \"{}\" is only available on entities, modules, instances, self, parent, or typeof results", expression.member );
+			this->diagnostic.error( expression.source, metadataErrorMessage );
+			return this->typeRegistry.getError();
+		}
+		if( expression.object->kind == ast::Node::Kind::IdentifierExpression ) {
+			ast::nodes::IdentifierExpression& identifierExpression = static_cast<ast::nodes::IdentifierExpression&>( *expression.object );
+			TypeSharedPointer identifierType = this->typeRegistry.lookupType( identifierExpression.name );
+			if( identifierType != nullptr ) {
+				metadataName = identifierExpression.name;
+				metadataPackage = identifierType->package;
+				metadataQualified = metadataName;
+				if( metadataPackage.empty() == false ) {
+					metadataQualified = fmt::format( "{}.{}", metadataPackage, metadataName );
+				}
+				metadataIsDynamic = false;
+			}
+		}
+		if( metadataIsDynamic == false ) {
+			std::string metadataValue = metadataName;
+			if( expression.member != qualname::fields::MetadataName ) {
+				metadataValue = expression.member == qualname::fields::MetadataPackage ? metadataPackage : metadataQualified;
+			}
+			expression.builtinMetadataValue = metadataValue;
+		}
+		TypeSharedPointer stringType = this->typeRegistry.lookupType( qualname::classes::string::Name );
+		if( stringType == nullptr ) {
+			stringType = this->typeRegistry.getString();
+		}
+		return stringType;
+	}
+	
 	TypeSharedPointer Analyzer::analyzeMemberAccessExpression( ast::nodes::MemberAccessExpression& expression ) {
 		TypeSharedPointer objectType = this->analyzeExpression( expression.object );
 		if( objectType == nullptr || objectType->isError() ) {
@@ -3654,6 +4733,9 @@ namespace uranite::semantic {
 			this->completionPosition->location->line == expression.source->location->line &&
 			this->completionPosition->location->column >= expression.source->location->column ) {
 			this->collectTypeCompletions( objectType, expression.source );
+		}
+		if( this->isReservedMetadataName( expression.member ) ) {
+			return this->analyzeMetadataMemberAccess( expression, objectType );
 		}
 		if( objectType->kind == Type::Kind::Class ) {
 			ClassTypeSharedPointer classType = std::static_pointer_cast<ClassType>( objectType );
@@ -3691,6 +4773,7 @@ namespace uranite::semantic {
 				}
 			}
 			if( methodInformation && methodInformation->isProperty ) {
+				this->rejectPropertyAssignment( expression );
 				FunctionTypeSharedPointer functionType = std::dynamic_pointer_cast<FunctionType>( methodInformation->type );
 				if( functionType ) {
 					TypeSharedPointer returnType = functionType->returnType;
@@ -3716,6 +4799,10 @@ namespace uranite::semantic {
 				}
 			}
 			if( fieldInformation ) {
+				if( this->isAnalyzingAssignTarget_ == false && fieldInformation->isInitialized == false && expression.object && expression.object->kind == ast::Node::Kind::SelfExpression ) {
+					std::string uninitializedFieldErrorMessage = fmt::format( "use of uninitialized field \"{}\" of struct \"{}\"", expression.member, structType->qualified );
+					this->diagnostic.error( expression.source, uninitializedFieldErrorMessage );
+				}
 				TypeSharedPointer fieldType = fieldInformation->type;
 				lookup::SourceSharedPointer memberSource = expression.memberSource ? expression.memberSource : expression.source;
 				SymbolSharedPointer fieldSymbol = std::make_shared<Symbol>( fieldInformation->name, Symbol::Kind::Field, memberSource, fieldType );
@@ -3738,6 +4825,7 @@ namespace uranite::semantic {
 				}
 			}
 			if( methodInformation && methodInformation->isProperty ) {
+				this->rejectPropertyAssignment( expression );
 				FunctionTypeSharedPointer functionType = std::dynamic_pointer_cast<FunctionType>( methodInformation->type );
 				if( functionType ) {
 					TypeSharedPointer returnType = functionType->returnType;
@@ -3767,10 +4855,15 @@ namespace uranite::semantic {
 		else if( objectType->kind == Type::Kind::Enum ) {
 			EnumTypeSharedPointer enumType = std::static_pointer_cast<EnumType>( objectType );
 			if( expression.member == qualname::fields::Name ) {
-				return this->typeRegistry.lookupPrimitive( qualname::classes::string::Name );
+				TypeSharedPointer enumNameWrapperType = this->typeRegistry.lookupType( qualname::classes::string::Name );
+				return enumNameWrapperType != nullptr ? enumNameWrapperType : this->typeRegistry.lookupPrimitive( qualname::classes::string::Name );
 			}
 			if( expression.member == qualname::fields::Value ) {
-				return enumType->backedType ? enumType->backedType : this->typeRegistry.getInteger32();
+				if( enumType->backedType ) {
+					return enumType->backedType;
+				}
+				TypeSharedPointer enumValueWrapperType = this->typeRegistry.lookupType( qualname::classes::i32::Name );
+				return enumValueWrapperType != nullptr ? enumValueWrapperType : this->typeRegistry.getInteger32();
 			}
 			if( enumType->variants.empty() && enumType->astDeclaration != nullptr ) {
 				this->analyzeEnumDeclaration( *enumType->astDeclaration );
@@ -3786,11 +4879,14 @@ namespace uranite::semantic {
 				}
 			);
 			if( methodIterator != enumType->methods.end() && methodIterator->isProperty ) {
+				this->rejectPropertyAssignment( expression );
 				return this->typeRegistry.getError();
 			}
-			std::string noEnumMemberErrorMessage = fmt::format( "no variant or property \"{}\" in enum \"{}\"", expression.member, objectType->toString() );
-			this->diagnostic.error( expression.source, noEnumMemberErrorMessage );
-			return this->typeRegistry.getError();
+			if( methodIterator == enumType->methods.end() ) {
+				std::string noEnumMemberErrorMessage = fmt::format( "no variant or property \"{}\" in enum \"{}\"", expression.member, objectType->toString() );
+				this->diagnostic.error( expression.source, noEnumMemberErrorMessage );
+				return this->typeRegistry.getError();
+			}
 		}
 		if( objectType->kind == Type::Kind::Interface ) {
 			InterfaceTypeSharedPointer interfaceType = std::static_pointer_cast<InterfaceType>( objectType );
@@ -3801,6 +4897,7 @@ namespace uranite::semantic {
 				typesToCheck.pop_back();
 				for( MethodInfo& methodInformation : currentInterface->methods ) {
 					if( methodInformation.name == expression.member && methodInformation.isProperty ) {
+						this->rejectPropertyAssignment( expression );
 						FunctionTypeSharedPointer functionType = std::dynamic_pointer_cast<FunctionType>( methodInformation.type );
 						if( functionType ) {
 							return functionType->returnType;
@@ -3828,6 +4925,7 @@ namespace uranite::semantic {
 					}
 					MethodInfo* methodInformation = classType->findMethod( expression.member );
 					if( methodInformation && methodInformation->isProperty ) {
+						this->rejectPropertyAssignment( expression );
 						FunctionTypeSharedPointer functionType = std::dynamic_pointer_cast<FunctionType>( methodInformation->type );
 						if( functionType ) {
 							return functionType->returnType;
@@ -3843,6 +4941,157 @@ namespace uranite::semantic {
 				}
 			}
 		}
+		// Method reference (value position): resolve to Callable<Return, <Params...>>
+		{
+			TypeSharedPointer methodOwnerType = objectType;
+			bool isTypeReceiver = false;
+			if( methodOwnerType->kind == Type::Kind::Meta ) {
+				MetaTypeSharedPointer metaType = std::static_pointer_cast<MetaType>( methodOwnerType );
+				if( metaType->innerType != nullptr ) {
+					methodOwnerType = metaType->innerType;
+					isTypeReceiver = true;
+				}
+			}
+			else if( expression.object != nullptr && expression.object->kind == ast::Node::Kind::IdentifierExpression ) {
+				std::string identifierName = static_cast<ast::nodes::IdentifierExpression&>( *expression.object ).name;
+				TypeSharedPointer namedType = this->typeRegistry.lookupType( identifierName );
+				if( namedType != nullptr &&
+					( namedType->kind == Type::Kind::Class ||
+						namedType->kind == Type::Kind::Struct ||
+						namedType->kind == Type::Kind::Enum ||
+						namedType->kind == Type::Kind::Interface ) ) {
+					methodOwnerType = namedType;
+					isTypeReceiver = true;
+				}
+			}
+			std::vector<MethodInfo*> methodCandidates;
+			if( methodOwnerType->kind == Type::Kind::Class ) {
+				ClassTypeSharedPointer classType = std::static_pointer_cast<ClassType>( methodOwnerType );
+				methodCandidates = classType->findAllMethods( expression.member );
+				ClassTypeSharedPointer baseWalker = ( classType->baseClass != nullptr && classType->baseClass->kind == Type::Kind::Class )
+					? std::static_pointer_cast<ClassType>( classType->baseClass ) : nullptr;
+				while( baseWalker != nullptr && methodCandidates.empty() ) {
+					methodCandidates = baseWalker->findAllMethods( expression.member );
+					baseWalker = ( baseWalker->baseClass != nullptr && baseWalker->baseClass->kind == Type::Kind::Class )
+						? std::static_pointer_cast<ClassType>( baseWalker->baseClass ) : nullptr;
+				}
+			}
+			else if( methodOwnerType->kind == Type::Kind::Struct ) {
+				methodCandidates = std::static_pointer_cast<StructType>( methodOwnerType )->findAllMethods( expression.member );
+			}
+			else if( methodOwnerType->kind == Type::Kind::Enum ) {
+				methodCandidates = std::static_pointer_cast<EnumType>( methodOwnerType )->findAllMethods( expression.member );
+			}
+			else if( methodOwnerType->kind == Type::Kind::Interface ) {
+				std::vector<InterfaceType*> interfacesToCheck;
+				interfacesToCheck.push_back( std::static_pointer_cast<InterfaceType>( methodOwnerType ).get() );
+				std::vector<InterfaceType*> checkedInterfaces;
+				while( interfacesToCheck.empty() == false ) {
+					InterfaceType* currentInterface = interfacesToCheck.back();
+					interfacesToCheck.pop_back();
+					if( std::find( checkedInterfaces.begin(), checkedInterfaces.end(), currentInterface ) != checkedInterfaces.end() ) {
+						continue;
+					}
+					checkedInterfaces.push_back( currentInterface );
+					std::vector<MethodInfo*> interfaceMethods = currentInterface->findAllMethods( expression.member );
+					methodCandidates.insert( methodCandidates.end(), interfaceMethods.begin(), interfaceMethods.end() );
+					for( TypeSharedPointer& parentInterfaceType : currentInterface->parentInterfaces ) {
+						if( parentInterfaceType != nullptr && parentInterfaceType->kind == Type::Kind::Interface ) {
+							interfacesToCheck.push_back( std::static_pointer_cast<InterfaceType>( parentInterfaceType ).get() );
+						}
+					}
+				}
+			}
+			if( methodCandidates.empty() == false ) {
+				std::function<TypeSharedPointer( MethodInfo* )> makeCallableType = [&]( MethodInfo* methodInformation ) -> TypeSharedPointer {
+					FunctionTypeSharedPointer functionType = std::dynamic_pointer_cast<FunctionType>( methodInformation->type );
+					if( functionType == nullptr ) {
+						return this->typeRegistry.getError();
+					}
+					std::vector<TypeSharedPointer> parameterTypes = functionType->parameterTypes;
+					return this->typeRegistry.makeCallable( functionType->returnType, parameterTypes );
+				};
+				std::vector<MethodInfo*> filtered;
+				for( MethodInfo* candidate : methodCandidates ) {
+					if( candidate->isProperty ) {
+						continue;
+					}
+					if( isTypeReceiver == true && candidate->isStatic == false ) {
+						continue;
+					}
+					filtered.push_back( candidate );
+				}
+				if( filtered.empty() && isTypeReceiver == true ) {
+					std::string staticError = fmt::format( "cannot access non-static method \"{}\" on type \"{}\" without an instance", expression.member, methodOwnerType->toString() );
+					this->diagnostic.error( expression.source, staticError );
+					return this->typeRegistry.getError();
+				}
+				CallableTypeSharedPointer expectedCallable = nullptr;
+				if( this->expectedTypeHint != nullptr && this->expectedTypeHint->kind == Type::Kind::Callable ) {
+					expectedCallable = std::static_pointer_cast<CallableType>( this->expectedTypeHint );
+				}
+				std::function<TypeSharedPointer( MethodInfo* selected )> commitSelection = [&]( MethodInfo* selected ) -> TypeSharedPointer {
+					expression.isMethodReference = true;
+					expression.methodReferenceIsStatic = selected->isStatic;
+					expression.methodReferenceOwnerQualifiedName = methodOwnerType->qualified.empty() == false ? methodOwnerType->qualified : methodOwnerType->name;
+					expression.resolvedMemberSymbol = std::make_shared<Symbol>(
+						selected->name,
+						Symbol::Kind::Function,
+						expression.memberSource ? expression.memberSource : expression.source,
+						selected->type
+					);
+					return makeCallableType( selected );
+				};
+				if( filtered.size() == 1 ) {
+					MethodInfo* selected = filtered[0];
+					TypeSharedPointer selectedType = makeCallableType( selected );
+					if( expectedCallable != nullptr && selectedType->kind == Type::Kind::Callable ) {
+						if( this->typeRegistry.isAssignable( expectedCallable, selectedType ) == false ) {
+							std::string signatureMismatchError = fmt::format(
+								"method reference \"{}\" on type \"{}\" has signature \"{}\", which does not match expected \"{}\"",
+								expression.member, methodOwnerType->toString(), selectedType->toString(), expectedCallable->toString()
+							);
+							this->diagnostic.error( expression.source, signatureMismatchError );
+							return this->typeRegistry.getError();
+						}
+					}
+					return commitSelection( selected );
+				}
+				if( expectedCallable != nullptr ) {
+					MethodInfo* matched = nullptr;
+					int matchCount = 0;
+					for( MethodInfo* candidate : filtered ) {
+						TypeSharedPointer candidateType = makeCallableType( candidate );
+						if( candidateType->kind != Type::Kind::Callable ) {
+							continue;
+						}
+						CallableTypeSharedPointer candidateCallable = std::static_pointer_cast<CallableType>( candidateType );
+						if( candidateCallable->parameterTypes.size() != expectedCallable->parameterTypes.size() ) {
+							continue;
+						}
+						if( this->typeRegistry.isAssignable( expectedCallable, candidateType ) == false ) {
+							continue;
+						}
+						matched = candidate;
+						matchCount++;
+					}
+					if( matchCount == 1 && matched != nullptr ) {
+						return commitSelection( matched );
+					}
+					if( matchCount == 0 ) {
+						std::string noOverloadError = fmt::format(
+							"no overload of method \"{}\" on type \"{}\" matches expected \"{}\"",
+							expression.member, methodOwnerType->toString(), expectedCallable->toString()
+						);
+						this->diagnostic.error( expression.source, noOverloadError );
+						return this->typeRegistry.getError();
+					}
+				}
+				std::string ambiguousError = fmt::format( "ambiguous method reference \"{}\" on type \"{}\"", expression.member, methodOwnerType->toString() );
+				this->diagnostic.error( expression.source, ambiguousError );
+				return this->typeRegistry.getError();
+			}
+		}
 		std::string noMemberErrorMessage = fmt::format( "no member \"{}\" in type \"{}\"", expression.member, objectType->toString() );
 		this->diagnostic.error( expression.source, noMemberErrorMessage );
 		return this->typeRegistry.getError();
@@ -3851,6 +5100,11 @@ namespace uranite::semantic {
 	TypeSharedPointer Analyzer::analyzeMethodCallExpression( ast::nodes::MethodCallExpression& expression ) {
 		TypeSharedPointer objectType = this->analyzeExpression( expression.object );
 		if( objectType == nullptr || objectType->isError() ) {
+			return this->typeRegistry.getError();
+		}
+		if( this->isReservedMetadataName( expression.method ) ) {
+			std::string metadataCallableErrorMessage = fmt::format( "metadata fields are not callable \"{}\"", expression.method );
+			this->diagnostic.error( expression.source, metadataCallableErrorMessage );
 			return this->typeRegistry.getError();
 		}
 		for( ast::nodes::ExpressionSharedPointer& argumentExpression : expression.arguments ) {
@@ -3888,6 +5142,26 @@ namespace uranite::semantic {
 				if( expression.method == qualname::classes::object::methods::HashCode ) {
 					TypeSharedPointer intReturnType = this->typeRegistry.lookupType( qualname::classes::Int::Name );
 					return intReturnType != nullptr ? intReturnType : this->typeRegistry.getError();
+				}
+				FieldInfo* callableFieldInformation = nullptr;
+				ClassTypeSharedPointer callableFieldWalker = classType;
+				while( callableFieldWalker != nullptr && callableFieldInformation == nullptr ) {
+					FieldInfo* candidateFieldInformation = callableFieldWalker->findField( expression.method );
+					if( candidateFieldInformation != nullptr && candidateFieldInformation->type != nullptr &&
+						( candidateFieldInformation->type->kind == Type::Kind::Function ||
+						  candidateFieldInformation->type->kind == Type::Kind::Callable ) ) {
+						callableFieldInformation = candidateFieldInformation;
+					}
+					else {
+						callableFieldWalker = ( callableFieldWalker->baseClass != nullptr && callableFieldWalker->baseClass->kind == Type::Kind::Class )
+							? std::static_pointer_cast<ClassType>( callableFieldWalker->baseClass ) : nullptr;
+					}
+				}
+				if( callableFieldInformation != nullptr ) {
+					if( callableFieldInformation->type->kind == Type::Kind::Function ) {
+						return std::static_pointer_cast<FunctionType>( callableFieldInformation->type )->returnType;
+					}
+					return std::static_pointer_cast<CallableType>( callableFieldInformation->type )->returnType;
 				}
 				bool isCodegenIntrinsic = (
 					expression.method == qualname::classes::string::methods::CharCodeAt ||
@@ -3934,7 +5208,6 @@ namespace uranite::semantic {
 				int bestScore = -1;
 				MethodInfo* bestMethod = nullptr;
 				bool bestIsExactArity = false;
-				bool ambiguous = false;
 				for( MethodInfo* candidate : filteredCandidates ) {
 					if( candidate->type == nullptr || candidate->type->kind != Type::Kind::Function ) {
 						continue;
@@ -3970,7 +5243,7 @@ namespace uranite::semantic {
 						if( paramType->toString() == argumentType->toString() ) {
 							score += 2;
 						}
-						else if( this->typeRegistry.isAssignable( paramType, argumentType ) ) {
+						else if( this->isExpectedTypeCompatibleWithArgument( paramType, expression.arguments[paramIndex], argumentType ) ) {
 							score += 1;
 						}
 						else {
@@ -3986,7 +5259,6 @@ namespace uranite::semantic {
 						bestScore = score;
 						bestMethod = candidate;
 						bestIsExactArity = candidateIsExactArity;
-						ambiguous = false;
 					}
 					else if( score == bestScore && bestMethod != nullptr ) {
 						if( candidateIsExactArity && bestIsExactArity == false ) {
@@ -4001,6 +5273,9 @@ namespace uranite::semantic {
 				else if( filteredCandidates.empty() == false ) {
 					methodInformation = filteredCandidates[0];
 				}
+			}
+			if( methodInformation != nullptr && this->rejectPropertyCall( *methodInformation, expression.method, expression.source ) ) {
+				return this->typeRegistry.getError();
 			}
 			if( methodInformation != nullptr && methodInformation->type != nullptr && methodInformation->type->kind == Type::Kind::Function ) {
 				FunctionTypeSharedPointer functionType = std::static_pointer_cast<FunctionType>( methodInformation->type );
@@ -4069,7 +5344,14 @@ namespace uranite::semantic {
 					if( fullSubstitutionMap.empty() == false ) {
 						expectedType = this->substituteGenericParameters( expectedType, fullSubstitutionMap );
 					}
-					if( argumentType && expectedType && this->typeRegistry.isAssignable( expectedType, argumentType ) == false ) {
+					if( expectedType != nullptr && expectedType->kind == Type::Kind::Callable ) {
+						TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+						this->expectedTypeHint = expectedType;
+						argumentType = this->analyzeExpression( expression.arguments[argIndex] );
+						this->expectedTypeHint = savedExpectedTypeHint;
+					}
+					if( argumentType && expectedType &&
+						this->isExpectedTypeCompatibleWithArgument( expectedType, expression.arguments[argIndex], argumentType ) == false ) {
 						std::string argumentMismatchErrorMessage = fmt::format( "argument type mismatch: expected \"{}\" but found \"{}\"",
 							expectedType->toString(), argumentType->toString() );
 						this->diagnostic.error( expression.arguments[argIndex]->source, argumentMismatchErrorMessage );
@@ -4095,6 +5377,9 @@ namespace uranite::semantic {
 			StructTypeSharedPointer structType = std::static_pointer_cast<StructType>( resolvedObjectType );
 			std::vector<MethodInfo*> structMethodCandidates = structType->findAllMethods( expression.method );
 			if( structMethodCandidates.size() == 1 && structMethodCandidates[0]->type && structMethodCandidates[0]->type->kind == Type::Kind::Function ) {
+				if( this->rejectPropertyCall( *structMethodCandidates[0], expression.method, expression.source ) ) {
+					return this->typeRegistry.getError();
+				}
 				return std::static_pointer_cast<FunctionType>( structMethodCandidates[0]->type )->returnType;
 			}
 			else if( structMethodCandidates.size() > 1 ) {
@@ -4129,7 +5414,7 @@ namespace uranite::semantic {
 						if( candidateFunction->parameterTypes[paramIndex]->toString() == argumentType->toString() ) {
 							score += 2;
 						}
-						else if( this->typeRegistry.isAssignable( candidateFunction->parameterTypes[paramIndex], argumentType ) ) {
+						else if( this->isExpectedTypeCompatibleWithArgument( candidateFunction->parameterTypes[paramIndex], expression.arguments[paramIndex], argumentType ) ) {
 							score += 1;
 						}
 						else {
@@ -4146,10 +5431,16 @@ namespace uranite::semantic {
 					}
 				}
 				if( bestMethod != nullptr && bestMethod->type && bestMethod->type->kind == Type::Kind::Function ) {
+					if( this->rejectPropertyCall( *bestMethod, expression.method, expression.source ) ) {
+						return this->typeRegistry.getError();
+					}
 					return std::static_pointer_cast<FunctionType>( bestMethod->type )->returnType;
 				}
 			}
 			if( structMethodCandidates.empty() == false && structMethodCandidates[0]->type && structMethodCandidates[0]->type->kind == Type::Kind::Function ) {
+				if( this->rejectPropertyCall( *structMethodCandidates[0], expression.method, expression.source ) ) {
+					return this->typeRegistry.getError();
+				}
 				return std::static_pointer_cast<FunctionType>( structMethodCandidates[0]->type )->returnType;
 			}
 		}
@@ -4164,6 +5455,9 @@ namespace uranite::semantic {
 			);
 			if( methodIterator != enumType->methods.end() && methodIterator->type != nullptr &&
 				methodIterator->type->kind == Type::Kind::Function ) {
+				if( this->rejectPropertyCall( *methodIterator, expression.method, expression.source ) ) {
+					return this->typeRegistry.getError();
+				}
 				return std::static_pointer_cast<FunctionType>( methodIterator->type )->returnType;
 			}
 			for( EnumVariantInfo& variantInformation : enumType->variants ) {
@@ -4176,6 +5470,9 @@ namespace uranite::semantic {
 				);
 				if( variantMethodIterator != variantInformation.methods.end() && variantMethodIterator->type != nullptr &&
 					variantMethodIterator->type->kind == Type::Kind::Function ) {
+					if( this->rejectPropertyCall( *variantMethodIterator, expression.method, expression.source ) ) {
+						return this->typeRegistry.getError();
+					}
 					return std::static_pointer_cast<FunctionType>( variantMethodIterator->type )->returnType;
 				}
 			}
@@ -4195,6 +5492,9 @@ namespace uranite::semantic {
 					typesToCheck.pop_back();
 					for( MethodInfo& methodInformation : currentInterface->methods ) {
 						if( methodInformation.name == expression.method && methodInformation.type && methodInformation.type->kind == Type::Kind::Function ) {
+							if( this->rejectPropertyCall( methodInformation, expression.method, expression.source ) ) {
+								return this->typeRegistry.getError();
+							}
 							FunctionTypeSharedPointer functionType = std::static_pointer_cast<FunctionType>( methodInformation.type );
 							return functionType->returnType;
 						}
@@ -4216,6 +5516,9 @@ namespace uranite::semantic {
 				typesToCheck.pop_back();
 				for( MethodInfo& methodInformation : currentInterface->methods ) {
 					if( methodInformation.name == expression.method && methodInformation.type && methodInformation.type->kind == Type::Kind::Function ) {
+						if( this->rejectPropertyCall( methodInformation, expression.method, expression.source ) ) {
+							return this->typeRegistry.getError();
+						}
 						return std::static_pointer_cast<FunctionType>( methodInformation.type )->returnType;
 					}
 				}
@@ -4232,6 +5535,9 @@ namespace uranite::semantic {
 				ClassTypeSharedPointer noneClassType = std::static_pointer_cast<ClassType>( noneTypeResolved );
 				MethodInfo* methodInformation = noneClassType->findMethod( expression.method );
 				if( methodInformation != nullptr && methodInformation->type != nullptr && methodInformation->type->kind == Type::Kind::Function ) {
+					if( this->rejectPropertyCall( *methodInformation, expression.method, expression.source ) ) {
+						return this->typeRegistry.getError();
+					}
 					return std::static_pointer_cast<FunctionType>( methodInformation->type )->returnType;
 				}
 			}
@@ -4245,11 +5551,19 @@ namespace uranite::semantic {
 			return;
 		}
 		if( statement.value ) {
+			TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+			this->expectedTypeHint = this->currentReturnType;
 			TypeSharedPointer valueType = this->analyzeExpression( statement.value );
+			this->expectedTypeHint = savedExpectedTypeHint;
 			if( this->currentReturnType && this->currentReturnType->isVoid() ) {
 				this->diagnostic.error( statement.source, "cannot return a value from a function with return type \"Void\"" );
 			}
-			else if( this->currentReturnType && valueType && this->typeRegistry.isAssignable( this->currentReturnType, valueType ) == false ) {
+			else if( this->isRejectedCallableConversion( this->currentReturnType, statement.value, valueType ) ) {
+				std::string callableReturnErrorMessage = fmt::format( "cannot return runtime function value of type \"{}\" as Callable \"{}\": only compile-time function symbols, lambdas, and method references can convert to Callable", valueType->toString(), this->currentReturnType->toString() );
+				this->diagnostic.error( statement.source, callableReturnErrorMessage );
+			}
+			else if( this->currentReturnType && valueType &&
+				this->isExpectedTypeCompatibleWithArgument( this->currentReturnType, statement.value, valueType ) == false ) {
 				std::string returnTypeMismatchErrorMessage = fmt::format( "return type mismatch: expected \"{}\" but found \"{}\"", this->currentReturnType->toString(), valueType->toString() );
 				this->diagnostic.error( statement.source, returnTypeMismatchErrorMessage );
 			}
@@ -4419,6 +5733,7 @@ namespace uranite::semantic {
 	}
 	
 	void Analyzer::analyzeStructDeclaration( ast::nodes::StructDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		StructTypeSharedPointer structType = std::dynamic_pointer_cast<StructType>( this->typeRegistry.lookupType( declaration.name ) );
 		if( structType == nullptr ) {
 			return;
@@ -4481,6 +5796,7 @@ namespace uranite::semantic {
 		structType->fields.clear();
 		int currentFieldIndex = 0;
 		for( ast::nodes::FieldDeclarationSharedPointer& fieldDeclaration : declaration.fields ) {
+			this->validateReservedMetadataName( fieldDeclaration->name, fieldDeclaration->source );
 			TypeSharedPointer fieldType = this->resolveType( fieldDeclaration->type );
 			FieldInfo fieldInformation;
 			fieldInformation.name = fieldDeclaration->name;
@@ -4489,6 +5805,84 @@ namespace uranite::semantic {
 			fieldInformation.isStatic = fieldDeclaration->isStatic;
 			fieldInformation.index = currentFieldIndex++;
 			structType->fields.push_back( fieldInformation );
+			SymbolSharedPointer fieldSymbol = std::make_shared<Symbol>( fieldDeclaration->name, Symbol::Kind::Field, fieldDeclaration->source, fieldInformation.type );
+			fieldSymbol->access = fieldDeclaration->access;
+			this->currentScope->define( fieldDeclaration->name, fieldSymbol );
+		}
+		for( ast::nodes::DeclarationSharedPointer& methodDeclaration : declaration.methods ) {
+			if ( methodDeclaration->kind != ast::Node::Kind::FunctionDeclaration ) {
+				continue;
+			}
+			ast::nodes::FunctionDeclaration& constructorFunction = static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration );
+			if( constructorFunction.name != declaration.name ) {
+				continue;
+			}
+			for( ast::nodes::FunctionParameterSharedPointer& propertyParameter : constructorFunction.parameters ) {
+				if( propertyParameter->isProperty == false || propertyParameter->type == nullptr ) {
+					continue;
+				}
+				bool fieldConflict = false;
+				for( const FieldInfo& existingField : structType->fields ) {
+					if( existingField.name == propertyParameter->name ) {
+						fieldConflict = true;
+						break;
+					}
+				}
+				if( fieldConflict ) {
+					this->diagnostic.error(
+						propertyParameter->source,
+						fmt::format( "promoted parameter \"{}\" conflicts with an existing field", propertyParameter->name )
+					);
+					continue;
+				}
+				TypeSharedPointer propertyType = this->resolveType( propertyParameter->type );
+				FieldInfo propertyFieldInformation;
+				propertyFieldInformation.name = propertyParameter->name;
+				propertyFieldInformation.type = propertyType ? propertyType : this->typeRegistry.getError();
+				propertyFieldInformation.access = propertyParameter->propertyAccess;
+				propertyFieldInformation.index = currentFieldIndex++;
+				structType->fields.push_back( propertyFieldInformation );
+				SymbolSharedPointer propertySymbol = std::make_shared<Symbol>( propertyParameter->name, Symbol::Kind::Field, propertyParameter->source, propertyFieldInformation.type );
+				propertySymbol->access = propertyParameter->propertyAccess;
+				this->currentScope->define( propertyParameter->name, propertySymbol );
+			}
+		}
+		if( declaration.isBuiltin ) {
+			for( FieldInfo& fieldInfo : structType->fields ) {
+				fieldInfo.isInitialized = true;
+				SymbolSharedPointer fieldSymbol = this->currentScope->lookupLocal( fieldInfo.name );
+				if( fieldSymbol != nullptr ) {
+					fieldSymbol->isInitialized = true;
+				}
+			}
+		}
+		else {
+			std::unordered_set<std::string> initializedFieldNames;
+			for( FieldInfo& existingField : structType->fields ) {
+				if( existingField.isInitialized ) {
+					initializedFieldNames.insert( existingField.name );
+				}
+			}
+			for( ast::nodes::FieldDeclarationSharedPointer& fieldDeclaration : declaration.fields ) {
+				if( fieldDeclaration->defaultValue != nullptr ) {
+					initializedFieldNames.insert( fieldDeclaration->name );
+				}
+			}
+			for( ast::nodes::DeclarationSharedPointer& constructorMethod : declaration.methods ) {
+				if( constructorMethod->kind == ast::Node::Kind::FunctionDeclaration ) {
+					ast::nodes::FunctionDeclaration& constructorFunction = static_cast<ast::nodes::FunctionDeclaration&>( *constructorMethod );
+					if( constructorFunction.name == declaration.name ) {
+						this->collectConstructorInitializedFields( constructorFunction, initializedFieldNames );
+					}
+				}
+			}
+			for( FieldInfo& fieldInfo : structType->fields ) {
+				fieldInfo.isInitialized = initializedFieldNames.count( fieldInfo.name ) > 0 || ( fieldInfo.type && fieldInfo.type->kind == Type::Kind::Optional );
+				SymbolSharedPointer fieldSymbol = this->currentScope->lookupLocal( fieldInfo.name );
+				if( fieldSymbol != nullptr ) {
+					fieldSymbol->isInitialized = fieldInfo.isInitialized;
+				}
+			}
 		}
 		for( ast::nodes::DeclarationSharedPointer& methodDeclaration : declaration.methods ) {
 			if( methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
@@ -4511,6 +5905,12 @@ namespace uranite::semantic {
 							break;
 						}
 					}
+				}
+			}
+			if( methodDeclaration->kind == ast::Node::Kind::FunctionDeclaration ) {
+				ast::nodes::FunctionDeclaration& promotionMethod = static_cast<ast::nodes::FunctionDeclaration&>( *methodDeclaration );
+				if( promotionMethod.name != declaration.name ) {
+					this->validateConstructorPromotion( promotionMethod );
 				}
 			}
 			this->analyzeDeclaration( methodDeclaration );
@@ -4553,6 +5953,7 @@ namespace uranite::semantic {
 	}
 	
 	void Analyzer::analyzeTraitDeclaration( ast::nodes::TraitDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		TraitTypeSharedPointer traitType = std::dynamic_pointer_cast<TraitType>( this->typeRegistry.lookupType( declaration.name ) );
 		if( traitType == nullptr ) {
 			return;
@@ -4562,6 +5963,7 @@ namespace uranite::semantic {
 			traitType->genericParameters.push_back( genericParameterType );
 		}
 		for( ast::nodes::FieldDeclarationSharedPointer& fieldDeclaration : declaration.fields ) {
+			this->validateReservedMetadataName( fieldDeclaration->name, fieldDeclaration->source );
 			TypeSharedPointer fieldType = this->resolveType( fieldDeclaration->type );
 			FieldInfo fieldInformation;
 			fieldInformation.name = fieldDeclaration->name;
@@ -4591,13 +5993,18 @@ namespace uranite::semantic {
 				methodInformation.isOverride = false;
 				methodInformation.isStatic = functionDeclaration.isStatic;
 				methodInformation.isFinal = false;
+				methodInformation.isProperty = functionDeclaration.isProperty;
 				methodInformation.virtualTableIndex = -1;
+				if( functionDeclaration.isProperty ) {
+					this->validatePropertyDeclaration( functionDeclaration );
+				}
 				traitType->methods.push_back( methodInformation );
 			}
 		}
 	}
 	
 	void Analyzer::analyzeTypeAliasDeclaration( ast::nodes::TypeAliasDeclaration& declaration ) {
+		this->validateReservedMetadataName( declaration.name, declaration.source );
 		TypeSharedPointer resolvedType = this->resolveType( declaration.aliasedTypeNode );
 		if( resolvedType ) {
 			this->typeRegistry.registerType( declaration.name, resolvedType );
@@ -4697,14 +6104,20 @@ namespace uranite::semantic {
 			variableType = this->resolveType( statement.type );
 		}
 		if( statement.initializer ) {
+			TypeSharedPointer savedExpectedTypeHint = this->expectedTypeHint;
+			if( variableType != nullptr ) {
+				this->expectedTypeHint = variableType;
+			}
 			TypeSharedPointer initializerType = this->analyzeExpression( statement.initializer );
+			this->expectedTypeHint = savedExpectedTypeHint;
 			if( variableType && variableType->kind == Type::Kind::Meta && initializerType && initializerType->kind != Type::Kind::Meta ) {
 				initializerType = this->typeRegistry.makeMeta( initializerType );
 			}
 			if( variableType == nullptr ) {
 				variableType = initializerType;
 			}
-			else if( initializerType && this->typeRegistry.isAssignable( variableType, initializerType ) == false ) {
+			else if( initializerType &&
+				this->isExpectedTypeCompatibleWithArgument( variableType, statement.initializer, initializerType ) == false ) {
 				bool autoWrapped = false;
 				if( variableType->kind == Type::Kind::Class &&
 					statement.initializer->kind != ast::Node::Kind::TupleExpression ) {
@@ -4725,6 +6138,10 @@ namespace uranite::semantic {
 					std::string typeMismatchErrorMessage = fmt::format( "cannot assign value of type \"{}\" to variable of type \"{}\"", initializerType->toString(), variableType->toString() );
 					this->diagnostic.error( statement.source, typeMismatchErrorMessage );
 				}
+			}
+			if( variableType != nullptr && this->isRejectedCallableConversion( variableType, statement.initializer, initializerType ) ) {
+				std::string callableInitErrorMessage = fmt::format( "cannot assign runtime function value of type \"{}\" to Callable \"{}\": only compile-time function symbols, lambdas, and method references can convert to Callable", initializerType->toString(), variableType->toString() );
+				this->diagnostic.error( statement.source, callableInitErrorMessage );
 			}
 		}
 		if( variableType == nullptr ) {
@@ -5087,8 +6504,18 @@ namespace uranite::semantic {
 			methodInformation.isOverride = functionDecl.isOverride;
 			methodInformation.isStatic = functionDecl.isStatic;
 			methodInformation.isFinal = functionDecl.isFinal;
+			methodInformation.isNative = functionDecl.isNative;
 			methodInformation.isProperty = functionDecl.isProperty;
 			methodInformation.virtualTableIndex = -1;
+			if( functionDecl.isNative && qualname::isOopWrapper( classType->qualified ) &&
+				lookupCompilerIntrinsic( classType->name, functionDecl.name ) == nullptr ) {
+				std::string missingIntrinsicErrorMessage = fmt::format(
+					"native method \"{}\" in class \"{}\" has no registered compiler intrinsic",
+					functionDecl.name,
+					classType->name
+				);
+				this->diagnostic.error( functionDecl.source, missingIntrinsicErrorMessage );
+			}
 			classType->methods.push_back( methodInformation );
 		}
 		for( std::unordered_map<std::string, TypeSharedPointer>::iterator savedIterator = savedGenericParams.begin(); savedIterator != savedGenericParams.end(); ++savedIterator ) {
@@ -5584,6 +7011,51 @@ namespace uranite::semantic {
 		return false;
 	}
 	
+	std::vector<SymbolSharedPointer> Analyzer::preferLocalModuleSymbols( const std::string& identifierName, const std::vector<SymbolSharedPointer>& candidates ) const {
+		if( candidates.size() <= 1 || this->currentSourceFile_.empty() ) {
+			return candidates;
+		}
+		std::vector<SymbolSharedPointer> localCandidates;
+		std::unordered_set<std::string> localCandidateKeys;
+		for( const SymbolSharedPointer& candidate : candidates ) {
+			if( candidate != nullptr && candidate->source != nullptr && candidate->source->filename == this->currentSourceFile_ ) {
+				std::string candidateKey = fmt::format( "{}#{}#{}#{}",
+					candidate->name,
+					candidate->source->filename,
+					candidate->source->location != nullptr ? candidate->source->location->line : -1,
+					candidate->typeref != nullptr ? candidate->typeref->toString() : "" );
+				if( localCandidateKeys.insert( candidateKey ).second ) {
+					localCandidates.push_back( candidate );
+				}
+			}
+		}
+		if( localCandidates.empty() == false ) {
+			return localCandidates;
+		}
+		std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator originIterator = this->currentImportOrigins_.find( identifierName );
+		if( originIterator != this->currentImportOrigins_.end() ) {
+			std::vector<SymbolSharedPointer> importedCandidates;
+			std::unordered_set<std::string> importedCandidateKeys;
+			for( const SymbolSharedPointer& candidate : candidates ) {
+				if( candidate != nullptr && candidate->source != nullptr &&
+					originIterator->second.count( candidate->source->filename ) > 0 ) {
+					std::string candidateKey = fmt::format( "{}#{}#{}#{}",
+						candidate->name,
+						candidate->source->filename,
+						candidate->source->location != nullptr ? candidate->source->location->line : -1,
+						candidate->typeref != nullptr ? candidate->typeref->toString() : "" );
+					if( importedCandidateKeys.insert( candidateKey ).second ) {
+						importedCandidates.push_back( candidate );
+					}
+				}
+			}
+			if( importedCandidates.empty() == false ) {
+				return importedCandidates;
+			}
+		}
+		return candidates;
+	}
+	
 	bool Analyzer::isKnownGenericParameterName( const std::string& name ) const {
 		for( const std::pair<const std::string, TypeSharedPointer>& typeEntry : this->typeRegistry.getUserTypes() ) {
 			if( typeEntry.second == nullptr ) {
@@ -5633,6 +7105,79 @@ namespace uranite::semantic {
 		return false;
 	}
 	
+	static std::string typeDeclarationSourceFile( const TypeSharedPointer& type ) {
+		if( type == nullptr ) {
+			return "";
+		}
+		if( type->kind == Type::Kind::Class ) {
+			ClassType* classType = static_cast<ClassType*>( type.get() );
+			if( classType->astDeclaration != nullptr && classType->astDeclaration->source != nullptr ) {
+				return classType->astDeclaration->source->filename;
+			}
+			return "";
+		}
+		if( type->kind == Type::Kind::Interface ) {
+			InterfaceType* interfaceType = static_cast<InterfaceType*>( type.get() );
+			if( interfaceType->astDeclaration != nullptr && interfaceType->astDeclaration->source != nullptr ) {
+				return interfaceType->astDeclaration->source->filename;
+			}
+			return "";
+		}
+		if( type->kind == Type::Kind::Struct ) {
+			StructType* structType = static_cast<StructType*>( type.get() );
+			if( structType->astDeclaration != nullptr && structType->astDeclaration->source != nullptr ) {
+				return structType->astDeclaration->source->filename;
+			}
+			return "";
+		}
+		if( type->kind == Type::Kind::Enum ) {
+			EnumType* enumType = static_cast<EnumType*>( type.get() );
+			if( enumType->astDeclaration != nullptr && enumType->astDeclaration->source != nullptr ) {
+				return enumType->astDeclaration->source->filename;
+			}
+			return "";
+		}
+		if( type->kind == Type::Kind::Trait ) {
+			TraitType* traitType = static_cast<TraitType*>( type.get() );
+			if( traitType->astDeclaration != nullptr && traitType->astDeclaration->source != nullptr ) {
+				return traitType->astDeclaration->source->filename;
+			}
+			return "";
+		}
+		return "";
+	}
+
+	TypeSharedPointer Analyzer::resolveTypeByName( const std::string& name ) const {
+		TypeSharedPointer resolvedType = this->typeRegistry.lookupType( name );
+		if( this->currentSourceFile_.empty() ) {
+			return resolvedType;
+		}
+		for( const std::pair<const std::string, TypeSharedPointer>& typeEntry : this->typeRegistry.getUserTypes() ) {
+			const TypeSharedPointer& candidate = typeEntry.second;
+			if( candidate == nullptr || candidate->name != name ) {
+				continue;
+			}
+			std::string candidateSourceFile = typeDeclarationSourceFile( candidate );
+			if( candidateSourceFile.empty() == false && candidateSourceFile == this->currentSourceFile_ ) {
+				return candidate;
+			}
+		}
+		std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator originIterator = this->currentImportOrigins_.find( name );
+		if( originIterator != this->currentImportOrigins_.end() ) {
+			for( const std::pair<const std::string, TypeSharedPointer>& typeEntry : this->typeRegistry.getUserTypes() ) {
+				const TypeSharedPointer& candidate = typeEntry.second;
+				if( candidate == nullptr || candidate->name != name ) {
+					continue;
+				}
+				std::string candidateSourceFile = typeDeclarationSourceFile( candidate );
+				if( candidateSourceFile.empty() == false && originIterator->second.count( candidateSourceFile ) > 0 ) {
+					return candidate;
+				}
+			}
+		}
+		return resolvedType;
+	}
+
 	TypeSharedPointer Analyzer::resolveType( const ast::nodes::TypeNodeSharedPointer& typeNode ) {
 		if( typeNode == nullptr ) {
 			return nullptr;
@@ -5640,7 +7185,7 @@ namespace uranite::semantic {
 		switch( typeNode->kind ) {
 			case ast::Node::Kind::SimpleType: {
 				ast::nodes::SimpleTypeNode& simpleTypeNode = static_cast<ast::nodes::SimpleTypeNode&>( *typeNode );
-				TypeSharedPointer resolvedType = this->typeRegistry.lookupType( simpleTypeNode.name );
+				TypeSharedPointer resolvedType = this->resolveTypeByName( simpleTypeNode.name );
 				if( resolvedType == nullptr && simpleTypeNode.name == qualname::identifier::SelfType && this->currentScope->isInsideClass() ) {
 					return this->currentScope->classType;
 				}
@@ -5677,6 +7222,13 @@ namespace uranite::semantic {
 				if( genericTypeNode.name == qualname::classes::future::Name && genericTypeNode.typeArguments.size() == 1 ) {
 					TypeSharedPointer innerType = this->resolveType( genericTypeNode.typeArguments[0] );
 					return innerType ? this->typeRegistry.makeFuture( innerType ) : this->typeRegistry.getError();
+				}
+				if( genericTypeNode.name == "Union" ) {
+					std::vector<TypeSharedPointer> resolvedUnionTypes;
+					for( ast::nodes::TypeNodeSharedPointer& argumentNode : genericTypeNode.typeArguments ) {
+						resolvedUnionTypes.push_back( this->resolveType( argumentNode ) );
+					}
+					return this->typeRegistry.makeUnion( std::move( resolvedUnionTypes ) );
 				}
 				TypeSharedPointer baseType = this->typeRegistry.lookupType( genericTypeNode.name );
 				if( baseType == nullptr ) {
@@ -5744,7 +7296,7 @@ namespace uranite::semantic {
 					}
 					if( targetType->kind == Type::Kind::Array ) {
 						ArrayTypeSharedPointer arrayType = std::static_pointer_cast<ArrayType>( targetType );
-						return this->typeRegistry.makeArray( substituteType( arrayType->elementType, substitutionMap ), arrayType->size );
+						return this->typeRegistry.makeArray( substituteType( arrayType->elementType, substitutionMap ) );
 					}
 					if( targetType->kind == Type::Kind::Future ) {
 						return this->typeRegistry.makeFuture( substituteType( std::static_pointer_cast<FutureType>( targetType )->innerType, substitutionMap ) );
@@ -6083,7 +7635,11 @@ namespace uranite::semantic {
 					parameterTypes.push_back( resolvedParameter ? resolvedParameter : this->typeRegistry.getError() );
 				}
 				TypeSharedPointer returnType = this->resolveType( functionTypeNode.returnType );
-				return this->typeRegistry.makeFunction( std::move( parameterTypes ), returnType ? returnType : this->typeRegistry.getVoid() );
+				TypeSharedPointer functionType = this->typeRegistry.makeFunction( std::move( parameterTypes ), returnType ? returnType : this->typeRegistry.getVoid() );
+				if( functionTypeNode.isExtern && functionType != nullptr && functionType->kind == Type::Kind::Function ) {
+					std::static_pointer_cast<FunctionType>( functionType )->isExtern = true;
+				}
+				return functionType;
 			}
 			case ast::Node::Kind::OptionalType: {
 				ast::nodes::OptionalTypeNode& optionalNode = static_cast<ast::nodes::OptionalTypeNode&>( *typeNode );
@@ -6142,6 +7698,12 @@ namespace uranite::semantic {
 		std::vector<ast::nodes::TypeNodeSharedPointer> argNodes;
 		for( TypeSharedPointer typeArg : typeArgs ) {
 			std::string argName = this->semanticTypeToRegistryName( typeArg );
+			if( argName.empty() && typeArg != nullptr ) {
+				argName = typeArg->toString();
+			}
+			if( typeArg != nullptr && argName.empty() == false && this->typeRegistry.lookupType( argName ) == nullptr ) {
+				this->typeRegistry.registerType( argName, typeArg );
+			}
 			argNodes.push_back( std::make_shared<ast::nodes::SimpleTypeNode>( argName, source ) );
 		}
 		ast::nodes::TypeNodeSharedPointer genericNode = std::make_shared<ast::nodes::GenericTypeNode>( baseName, std::move( argNodes ), source );
@@ -6256,6 +7818,10 @@ namespace uranite::semantic {
 		return this->resolveType( typeNode );
 	}
 	
+	TypeSharedPointer Analyzer::substituteGenerics( TypeSharedPointer type, const std::unordered_map<std::string, TypeSharedPointer>& substitutionMap ) {
+		return this->substituteGenericParameters( std::move( type ), substitutionMap );
+	}
+	
 	TypeSharedPointer Analyzer::substituteGenericParameters( TypeSharedPointer type, const std::unordered_map<std::string, TypeSharedPointer>& substitutionMap ) {
 		if( type == nullptr || substitutionMap.empty() ) {
 			return type;
@@ -6273,7 +7839,7 @@ namespace uranite::semantic {
 		}
 		if( type->kind == Type::Kind::Array ) {
 			ArrayTypeSharedPointer arrayType = std::static_pointer_cast<ArrayType>( type );
-			return this->typeRegistry.makeArray( this->substituteGenericParameters( arrayType->elementType, substitutionMap ), arrayType->size );
+			return this->typeRegistry.makeArray( this->substituteGenericParameters( arrayType->elementType, substitutionMap ) );
 		}
 		if( type->kind == Type::Kind::Future ) {
 			return this->typeRegistry.makeFuture( this->substituteGenericParameters( std::static_pointer_cast<FutureType>( type )->innerType, substitutionMap ) );

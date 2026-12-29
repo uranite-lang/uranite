@@ -30,7 +30,22 @@ namespace uranite::ir::hir {
 	static std::string deriveModulePath( const std::string& pathname ) {
 		size_t stdlibsPos = pathname.find( "stdlibs/" );
 		if( stdlibsPos == std::string::npos ) {
-			return "";
+			if( pathname.empty() ) {
+				return "";
+			}
+			// Non-stdlib sources have no canonical package root available here, so
+			// derive a stable module identity from the source path itself. This keeps
+			// free-function symbols unique across user modules while matching the
+			// identity used at call sites (both come from the same Source).
+			std::string pathModule = "module";
+			for( char pathChar : pathname ) {
+				bool isIdentifierChar = ( pathChar >= 'a' && pathChar <= 'z' ) ||
+					( pathChar >= 'A' && pathChar <= 'Z' ) ||
+					( pathChar >= '0' && pathChar <= '9' ) ||
+					pathChar == '_';
+				pathModule += isIdentifierChar ? pathChar : '_';
+			}
+			return pathModule;
 		}
 		std::string relative = pathname.substr( stdlibsPos + 8 );
 		size_t extPos = relative.rfind( ".urn" );
@@ -61,6 +76,13 @@ namespace uranite::ir::hir {
 		if( expression->semanticType != nullptr ) {
 			return expression->semanticType;
 		}
+		if( expression->kind == ast::Node::Kind::RegexLiteral ) {
+			semantic::TypeSharedPointer regexType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::regexp::Qualified );
+			if( regexType == nullptr ) {
+				regexType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::regexp::Name );
+			}
+			return regexType;
+		}
 		if( expression->kind == ast::Node::Kind::SelfExpression ) {
 			if( this->currentOwnerClassName.empty() ) {
 				return nullptr;
@@ -83,7 +105,7 @@ namespace uranite::ir::hir {
 				return nullptr;
 			}
 			std::string memberName = memberAccess.member;
-			auto lookupFieldType = [&]( semantic::TypeSharedPointer type ) -> semantic::TypeSharedPointer {
+			std::function<semantic::TypeSharedPointer( semantic::TypeSharedPointer )> lookupFieldType = [&]( semantic::TypeSharedPointer type ) -> semantic::TypeSharedPointer {
 				if( type->kind == semantic::Type::Kind::Class ) {
 					semantic::ClassTypeSharedPointer classType = std::static_pointer_cast<semantic::ClassType>( type );
 					semantic::FieldInfo* fieldInfo = classType->findField( memberName );
@@ -356,7 +378,7 @@ namespace uranite::ir::hir {
 		hirFunction->isNativeMethod = declaration.isNative;
 		hirFunction->isNakedMethod = declaration.isNaked;
 		hirFunction->isPropertyMethod = declaration.isProperty;
-		if( declaration.source != nullptr ) {
+		if( declaration.source != nullptr && declaration.name != "main" ) {
 			std::string modulePath = deriveModulePath( declaration.source->filename );
 			if( modulePath.empty() == false ) {
 				hirFunction->mangledName = fmt::format( "{}.{}", modulePath, declaration.name );
@@ -372,9 +394,12 @@ namespace uranite::ir::hir {
 				hirFunction->genericParameters.push_back( this->lowerGenericParameter( *genericParameter ) );
 			}
 		}
+		semantic::TypeSharedPointer savedReturnType = this->currentReturnType;
+		this->currentReturnType = returnType;
 		if( declaration.body.empty() == false ) {
 			hirFunction->functionBody = this->lowerStatementBlock( declaration.body, declaration.source );
 		}
+		this->currentReturnType = savedReturnType;
 		for( const std::pair<std::string, semantic::TypeSharedPointer>& saved : savedGenericTypes ) {
 			if( saved.second != nullptr ) {
 				this->semanticAnalyzer.types().registerType( saved.first, saved.second );
@@ -553,6 +578,31 @@ namespace uranite::ir::hir {
 		for( const ast::nodes::FieldDeclarationSharedPointer& field : declaration.fields ) {
 			if( field != nullptr ) {
 				hirStruct->fieldDescriptors.push_back( this->lowerFieldDeclaration( *field, fieldIndex++ ) );
+			}
+		}
+		
+		// Promoted constructor fields: constructor parameters declared with a
+		// visibility modifier promote to instance fields, appended after the
+		// declared fields in constructor scan order (matching the semantic
+		// analyzer's promoted field registration).
+		for( const ast::nodes::DeclarationSharedPointer& method : declaration.methods ) {
+			if( method == nullptr || method->kind != ast::Node::Kind::FunctionDeclaration ) {
+				continue;
+			}
+			ast::nodes::FunctionDeclaration& constructorFunction = static_cast<ast::nodes::FunctionDeclaration&>( *method );
+			if( constructorFunction.name != declaration.name ) {
+				continue;
+			}
+			for( const ast::nodes::FunctionParameterSharedPointer& promotedParameter : constructorFunction.parameters ) {
+				if( promotedParameter == nullptr || promotedParameter->isProperty == false || promotedParameter->type == nullptr ) {
+					continue;
+				}
+				HIRFieldDescriptor promotedFieldDescriptor;
+				promotedFieldDescriptor.fieldName = promotedParameter->name;
+				promotedFieldDescriptor.fieldType = this->resolveTypeNode( promotedParameter->type );
+				promotedFieldDescriptor.fieldIndex = fieldIndex++;
+				promotedFieldDescriptor.fieldAccess = promotedParameter->propertyAccess;
+				hirStruct->fieldDescriptors.push_back( std::move( promotedFieldDescriptor ) );
 			}
 		}
 		for( const ast::nodes::GenericParameterSharedPointer& genericParameter : declaration.genericParameters ) {
@@ -759,6 +809,7 @@ namespace uranite::ir::hir {
 				HIRNodeSharedPointer initializerExpression = nullptr;
 				if( variableStatement.initializer != nullptr ) {
 					initializerExpression = this->lowerExpression( variableStatement.initializer );
+					initializerExpression = this->coerceToExpectedType( initializerExpression, variableType );
 				}
 				else if( variableType && variableType->kind == semantic::Type::Kind::Optional ) {
 					initializerExpression = std::make_shared<HIRNoneLiteral>( variableType, variableStatement.source );
@@ -780,6 +831,29 @@ namespace uranite::ir::hir {
 				ast::nodes::AssignStatement& assignStatement = static_cast<ast::nodes::AssignStatement&>( *statement );
 				HIRNodeSharedPointer targetExpression = this->lowerExpression( assignStatement.target );
 				HIRNodeSharedPointer valueExpression = this->lowerExpression( assignStatement.value );
+				if( assignStatement.operation == token::Type::Assignment && targetExpression != nullptr ) {
+					if( targetExpression->nodeKind == HIRNodeKind::IndexAccess ) {
+						HIRIndexAccess& indexAccess = static_cast<HIRIndexAccess&>( *targetExpression );
+						indexAccess.indexExpression = this->coerceContainerKeyType( indexAccess.objectExpression, indexAccess.indexExpression );
+						semantic::TypeSharedPointer containerType = indexAccess.objectExpression != nullptr
+							? indexAccess.objectExpression->resolvedType : nullptr;
+						if( this->isIndexableContainer( containerType ) ) {
+							valueExpression = this->coerceToExpectedType( valueExpression, indexAccess.resolvedType );
+							std::vector<HIRNodeSharedPointer> setterArguments;
+							setterArguments.push_back( indexAccess.indexExpression );
+							setterArguments.push_back( valueExpression );
+							std::shared_ptr<HIRMethodCall> setterCall = std::make_shared<HIRMethodCall>(
+								indexAccess.objectExpression,
+								semantic::qualname::interfaces::indexable::methods::Set,
+								std::move( setterArguments ),
+								this->semanticAnalyzer.types().getVoid(),
+								assignStatement.source
+							);
+							return std::make_shared<HIRExpressionStatement>( std::move( setterCall ), assignStatement.source );
+						}
+					}
+					valueExpression = this->coerceToExpectedType( valueExpression, targetExpression->resolvedType );
+				}
 				return std::make_shared<HIRAssignment>(
 					assignStatement.operation,
 					std::move( targetExpression ),
@@ -792,6 +866,9 @@ namespace uranite::ir::hir {
 				HIRNodeSharedPointer returnValue = nullptr;
 				if( returnStatement.value != nullptr ) {
 					returnValue = this->lowerExpression( returnStatement.value );
+					if( this->currentReturnType != nullptr ) {
+						returnValue = this->coerceToExpectedType( returnValue, this->currentReturnType );
+					}
 				}
 				return std::make_shared<HIRReturn>( std::move( returnValue ), returnStatement.source );
 			}
@@ -971,6 +1048,375 @@ namespace uranite::ir::hir {
 		}
 	}
 	
+	semantic::TypeSharedPointer HIRLowering::instantiateType( const semantic::TypeSharedPointer& type, const std::unordered_map<std::string, semantic::TypeSharedPointer>& substitutionMap ) {
+		if( type == nullptr ) {
+			return nullptr;
+		}
+		if( substitutionMap.empty() ) {
+			return type;
+		}
+		return this->semanticAnalyzer.substituteGenerics( type, substitutionMap );
+	}
+	
+	std::unordered_map<std::string, semantic::TypeSharedPointer> HIRLowering::typeSubstitutionMap( const semantic::TypeSharedPointer& type ) const {
+		std::unordered_map<std::string, semantic::TypeSharedPointer> substitutionMap;
+		if( type == nullptr ) {
+			return substitutionMap;
+		}
+		if( type->kind == semantic::Type::Kind::Class ) {
+			semantic::ClassTypeSharedPointer classType = std::dynamic_pointer_cast<semantic::ClassType>( type );
+			if( classType == nullptr ) {
+				return substitutionMap;
+			}
+			for( const std::pair<const std::string, semantic::TypeSharedPointer>& substitution : classType->typeSubstitutions ) {
+				substitutionMap[substitution.first] = substitution.second;
+			}
+		}
+		else if( type->kind == semantic::Type::Kind::Struct ) {
+			semantic::StructTypeSharedPointer structType = std::dynamic_pointer_cast<semantic::StructType>( type );
+			if( structType == nullptr ) {
+				return substitutionMap;
+			}
+			for( const std::pair<const std::string, semantic::TypeSharedPointer>& substitution : structType->typeSubstitutions ) {
+				substitutionMap[substitution.first] = substitution.second;
+			}
+		}
+		return substitutionMap;
+	}
+	
+	int32_t HIRLowering::findUnionVariantIndex( const semantic::TypeSharedPointer& unionType, const semantic::TypeSharedPointer& valueType ) const {
+		if( unionType == nullptr || unionType->kind != semantic::Type::Kind::Union || valueType == nullptr ) {
+			return -1;
+		}
+		semantic::UnionTypeSharedPointer unionTypePointer = std::static_pointer_cast<semantic::UnionType>( unionType );
+		std::string valueName = valueType->name;
+		size_t valueGenericPosition = valueName.find( '<' );
+		if( valueGenericPosition != std::string::npos ) {
+			valueName = valueName.substr( 0, valueGenericPosition );
+		}
+		std::string valueQualified = valueType->qualified.empty() == false ? valueType->qualified : valueType->name;
+		size_t valueQualifiedGeneric = valueQualified.find( '<' );
+		if( valueQualifiedGeneric != std::string::npos ) {
+			valueQualified = valueQualified.substr( 0, valueQualifiedGeneric );
+		}
+		for( size_t index = 0; index < unionTypePointer->types.size(); index++ ) {
+			const semantic::TypeSharedPointer& memberType = unionTypePointer->types[index];
+			if( memberType == nullptr ) {
+				continue;
+			}
+			std::string memberName = memberType->name;
+			size_t memberGenericPosition = memberName.find( '<' );
+			if( memberGenericPosition != std::string::npos ) {
+				memberName = memberName.substr( 0, memberGenericPosition );
+			}
+			std::string memberQualified = memberType->qualified.empty() == false ? memberType->qualified : memberType->name;
+			size_t memberQualifiedGeneric = memberQualified.find( '<' );
+			if( memberQualifiedGeneric != std::string::npos ) {
+				memberQualified = memberQualified.substr( 0, memberQualifiedGeneric );
+			}
+			if( memberType->kind == valueType->kind ) {
+				if( memberQualified.empty() == false && valueQualified.empty() == false && memberQualified == valueQualified ) {
+					return static_cast<int32_t>( index );
+				}
+				if( memberName.empty() == false && memberName == valueName ) {
+					return static_cast<int32_t>( index );
+				}
+			}
+			if( memberType->kind == semantic::Type::Kind::Callable && valueType->kind == semantic::Type::Kind::Function &&
+				std::static_pointer_cast<semantic::FunctionType>( valueType )->isExtern == false ) {
+				return static_cast<int32_t>( index );
+			}
+			if( memberType->kind == semantic::Type::Kind::Class && valueType->kind == semantic::Type::Kind::Class ) {
+				if( memberName == valueName || ( memberQualified.empty() == false && memberQualified == valueQualified ) ) {
+					return static_cast<int32_t>( index );
+				}
+			}
+			if( ( memberType->kind == semantic::Type::Kind::Integer && valueType->kind == semantic::Type::Kind::Class ) ||
+				( memberType->kind == semantic::Type::Kind::Class && valueType->kind == semantic::Type::Kind::Integer ) ) {
+				if( memberName == valueName ) {
+					return static_cast<int32_t>( index );
+				}
+			}
+			if( ( memberType->kind == semantic::Type::Kind::String && valueType->kind == semantic::Type::Kind::Class && valueName == memberName ) ||
+				( memberType->kind == semantic::Type::Kind::Class && valueType->kind == semantic::Type::Kind::String && valueName == memberName ) ) {
+				return static_cast<int32_t>( index );
+			}
+		}
+		return -1;
+	}
+	
+	HIRNodeSharedPointer HIRLowering::coerceToExpectedType( HIRNodeSharedPointer expression, const semantic::TypeSharedPointer& expectedType ) {
+		if( expression == nullptr || expectedType == nullptr ) {
+			return expression;
+		}
+		semantic::TypeSharedPointer sourceType = expression->resolvedType;
+		if( sourceType == nullptr ) {
+			return expression;
+		}
+		if( expression->nodeKind == HIRNodeKind::MatchExpression ) {
+			bool matchTargetsUnion = ( expectedType->kind == semantic::Type::Kind::Union );
+			if( expectedType->kind == semantic::Type::Kind::Optional ) {
+				semantic::OptionalTypeSharedPointer optionalMatchType = std::static_pointer_cast<semantic::OptionalType>( expectedType );
+				matchTargetsUnion = ( optionalMatchType->inner != nullptr && optionalMatchType->inner->kind == semantic::Type::Kind::Union );
+			}
+			if( matchTargetsUnion ) {
+				return this->coerceMatchExpression( expression, expectedType );
+			}
+		}
+		if( expression->nodeKind == HIRNodeKind::TupleLiteral && expectedType->kind == semantic::Type::Kind::Tuple ) {
+			semantic::TupleTypeSharedPointer expectedTupleType = std::static_pointer_cast<semantic::TupleType>( expectedType );
+			HIRTupleLiteral& tupleLiteral = static_cast<HIRTupleLiteral&>( *expression );
+			for( size_t index = 0; index < tupleLiteral.elementExpressions.size() && index < expectedTupleType->elements.size(); index++ ) {
+				if( tupleLiteral.elementExpressions[index] != nullptr && expectedTupleType->elements[index] != nullptr ) {
+					tupleLiteral.elementExpressions[index] = this->coerceToExpectedType( tupleLiteral.elementExpressions[index], expectedTupleType->elements[index] );
+				}
+			}
+			return expression;
+		}
+		if( expectedType->kind == semantic::Type::Kind::Class && expression->nodeKind == HIRNodeKind::MapLiteral ) {
+			semantic::ClassTypeSharedPointer expectedClassType = std::dynamic_pointer_cast<semantic::ClassType>( expectedType );
+			if( expectedClassType == nullptr ) {
+				return expression;
+			}
+			semantic::TypeSharedPointer keyExpectedType = nullptr;
+			semantic::TypeSharedPointer valueExpectedType = nullptr;
+			std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator keySub = expectedClassType->typeSubstitutions.find( "K" );
+			if( keySub != expectedClassType->typeSubstitutions.end() ) {
+				keyExpectedType = keySub->second;
+			}
+			std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator valueSub = expectedClassType->typeSubstitutions.find( "V" );
+			if( valueSub != expectedClassType->typeSubstitutions.end() ) {
+				valueExpectedType = valueSub->second;
+			}
+			if( keyExpectedType != nullptr || valueExpectedType != nullptr ) {
+				HIRMapLiteral& mapLiteral = static_cast<HIRMapLiteral&>( *expression );
+				for( std::pair<HIRNodeSharedPointer, HIRNodeSharedPointer>& entry : mapLiteral.entries ) {
+					if( keyExpectedType != nullptr && entry.first != nullptr ) {
+						entry.first = this->coerceToExpectedType( entry.first, keyExpectedType );
+					}
+					if( valueExpectedType != nullptr && entry.second != nullptr ) {
+						entry.second = this->coerceToExpectedType( entry.second, valueExpectedType );
+					}
+				}
+			}
+			return expression;
+		}
+		if( expectedType->kind == semantic::Type::Kind::Class && expression->nodeKind == HIRNodeKind::ArrayLiteral ) {
+			semantic::ClassTypeSharedPointer expectedClassType = std::dynamic_pointer_cast<semantic::ClassType>( expectedType );
+			if( expectedClassType == nullptr ) {
+				return expression;
+			}
+			semantic::TypeSharedPointer elementExpectedType = nullptr;
+			std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator valueSub = expectedClassType->typeSubstitutions.find( "V" );
+			if( valueSub != expectedClassType->typeSubstitutions.end() ) {
+				elementExpectedType = valueSub->second;
+			}
+			else {
+				std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator tSub = expectedClassType->typeSubstitutions.find( "T" );
+				if( tSub != expectedClassType->typeSubstitutions.end() ) {
+					elementExpectedType = tSub->second;
+				}
+				else {
+					std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator eSub = expectedClassType->typeSubstitutions.find( "E" );
+					if( eSub != expectedClassType->typeSubstitutions.end() ) {
+						elementExpectedType = eSub->second;
+					}
+				}
+			}
+			if( elementExpectedType != nullptr ) {
+				HIRArrayLiteral& arrayLiteral = static_cast<HIRArrayLiteral&>( *expression );
+				for( size_t index = 0; index < arrayLiteral.elementExpressions.size(); index++ ) {
+					if( arrayLiteral.elementExpressions[index] != nullptr ) {
+						arrayLiteral.elementExpressions[index] = this->coerceToExpectedType( arrayLiteral.elementExpressions[index], elementExpectedType );
+					}
+				}
+			}
+			return expression;
+		}
+		if( expectedType->kind == semantic::Type::Kind::Class && expression->nodeKind == HIRNodeKind::TupleLiteral ) {
+			semantic::ClassTypeSharedPointer expectedClassType = std::dynamic_pointer_cast<semantic::ClassType>( expectedType );
+			if( expectedClassType == nullptr ) {
+				return expression;
+			}
+			semantic::TypeSharedPointer tupleElementExpectedType = nullptr;
+			if( expectedClassType->genericParameters.empty() == false && expectedClassType->genericParameters[0] != nullptr ) {
+				std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator elementSubstitution =
+					expectedClassType->typeSubstitutions.find( expectedClassType->genericParameters[0]->name );
+				if( elementSubstitution != expectedClassType->typeSubstitutions.end() ) {
+					tupleElementExpectedType = elementSubstitution->second;
+				}
+			}
+			if( tupleElementExpectedType == nullptr ) {
+				std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator elementSubstitution = expectedClassType->typeSubstitutions.find( "E" );
+				if( elementSubstitution != expectedClassType->typeSubstitutions.end() ) {
+					tupleElementExpectedType = elementSubstitution->second;
+				}
+			}
+			if( tupleElementExpectedType != nullptr ) {
+				HIRTupleLiteral& tupleLiteral = static_cast<HIRTupleLiteral&>( *expression );
+				for( size_t index = 0; index < tupleLiteral.elementExpressions.size(); index++ ) {
+					if( tupleLiteral.elementExpressions[index] != nullptr ) {
+						tupleLiteral.elementExpressions[index] = this->coerceToExpectedType( tupleLiteral.elementExpressions[index], tupleElementExpectedType );
+					}
+				}
+			}
+			return expression;
+		}
+		if( expectedType->kind == semantic::Type::Kind::Union ) {
+			if( sourceType->kind == semantic::Type::Kind::Union ) {
+				semantic::UnionTypeSharedPointer sourceUnion = std::static_pointer_cast<semantic::UnionType>( sourceType );
+				semantic::UnionTypeSharedPointer targetUnion = std::static_pointer_cast<semantic::UnionType>( expectedType );
+				if( sourceUnion->types.size() == targetUnion->types.size() ) {
+					bool same = true;
+					for( size_t index = 0; index < sourceUnion->types.size(); index++ ) {
+						if( sourceUnion->types[index] == nullptr || targetUnion->types[index] == nullptr ) {
+							same = false;
+							break;
+						}
+						if( sourceUnion->types[index]->toString() != targetUnion->types[index]->toString() ) {
+							same = false;
+							break;
+						}
+					}
+					if( same ) {
+						return expression;
+					}
+				}
+				return std::make_shared<HIRBoxUnion>( expression, sourceType, expectedType, -1, expression->sourceLocation );
+			}
+			int32_t variantIndex = this->findUnionVariantIndex( expectedType, sourceType );
+			if( variantIndex < 0 ) {
+				semantic::UnionTypeSharedPointer unionTypePointer = std::static_pointer_cast<semantic::UnionType>( expectedType );
+				for( size_t index = 0; index < unionTypePointer->types.size(); index++ ) {
+					const semantic::TypeSharedPointer& memberType = unionTypePointer->types[index];
+					if( memberType == nullptr ) {
+						continue;
+					}
+					if( sourceType->kind == semantic::Type::Kind::Class && memberType->kind == semantic::Type::Kind::Class ) {
+						variantIndex = static_cast<int32_t>( index );
+						break;
+					}
+				}
+			}
+			if( variantIndex < 0 ) {
+				return expression;
+			}
+			return std::make_shared<HIRBoxUnion>( expression, sourceType, expectedType, variantIndex, expression->sourceLocation );
+		}
+		if( expectedType->kind == semantic::Type::Kind::Optional ) {
+			semantic::OptionalTypeSharedPointer optionalType = std::static_pointer_cast<semantic::OptionalType>( expectedType );
+			if( optionalType->inner != nullptr && optionalType->inner->kind == semantic::Type::Kind::Union ) {
+				if( sourceType->kind == semantic::Type::Kind::None ) {
+					return expression;
+				}
+				if( sourceType->kind == semantic::Type::Kind::Optional ) {
+					return expression;
+				}
+				HIRNodeSharedPointer boxedUnion = this->coerceToExpectedType( expression, optionalType->inner );
+				return boxedUnion;
+			}
+		}
+		return expression;
+	}
+	
+	HIRNodeSharedPointer HIRLowering::coerceMatchExpression( HIRNodeSharedPointer expression, const semantic::TypeSharedPointer& expectedType ) {
+		if( expression == nullptr || expression->nodeKind != HIRNodeKind::MatchExpression || expectedType == nullptr ) {
+			return expression;
+		}
+		semantic::TypeSharedPointer branchTargetType = expectedType;
+		if( expectedType->kind == semantic::Type::Kind::Optional ) {
+			branchTargetType = std::static_pointer_cast<semantic::OptionalType>( expectedType )->inner;
+		}
+		if( branchTargetType == nullptr || branchTargetType->kind != semantic::Type::Kind::Union ) {
+			return expression;
+		}
+		HIRMatchExpression& matchExpression = static_cast<HIRMatchExpression&>( *expression );
+		for( size_t index = 0; index < matchExpression.matchValues.size(); index++ ) {
+			if( matchExpression.matchValues[index] != nullptr ) {
+				matchExpression.matchValues[index] = this->coerceToExpectedType( matchExpression.matchValues[index], branchTargetType );
+			}
+		}
+		if( matchExpression.matchDefaultValue != nullptr ) {
+			matchExpression.matchDefaultValue = this->coerceToExpectedType( matchExpression.matchDefaultValue, branchTargetType );
+		}
+		matchExpression.resolvedType = expectedType;
+		return expression;
+	}
+	
+	HIRNodeSharedPointer HIRLowering::coerceContainerKeyType( HIRNodeSharedPointer containerExpression, HIRNodeSharedPointer indexExpression ) {
+		if( containerExpression == nullptr || indexExpression == nullptr ) {
+			return indexExpression;
+		}
+		semantic::TypeSharedPointer containerType = containerExpression->resolvedType;
+		if( containerType == nullptr ) {
+			return indexExpression;
+		}
+		semantic::TypeSharedPointer resolvedContainerType = containerType;
+		if( resolvedContainerType->kind == semantic::Type::Kind::Optional ) {
+			resolvedContainerType = std::static_pointer_cast<semantic::OptionalType>( resolvedContainerType )->inner;
+		}
+		if( resolvedContainerType == nullptr || resolvedContainerType->kind != semantic::Type::Kind::Class ) {
+			return indexExpression;
+		}
+		semantic::ClassTypeSharedPointer containerClassType = std::static_pointer_cast<semantic::ClassType>( resolvedContainerType );
+		semantic::TypeSharedPointer keyType = nullptr;
+		if( containerClassType->genericParameters.empty() == false && containerClassType->genericParameters[0] != nullptr ) {
+			std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator keySubstitution =
+				containerClassType->typeSubstitutions.find( containerClassType->genericParameters[0]->name );
+			if( keySubstitution != containerClassType->typeSubstitutions.end() ) {
+				keyType = keySubstitution->second;
+			}
+		}
+		if( keyType == nullptr ) {
+			std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator keySubstitution = containerClassType->typeSubstitutions.find( "K" );
+			if( keySubstitution != containerClassType->typeSubstitutions.end() ) {
+				keyType = keySubstitution->second;
+			}
+		}
+		if( keyType == nullptr ) {
+			return indexExpression;
+		}
+		return this->coerceToExpectedType( indexExpression, keyType );
+	}
+	
+	bool HIRLowering::isIndexableContainer( const semantic::TypeSharedPointer& containerType ) const {
+		if( containerType == nullptr ) {
+			return false;
+		}
+		semantic::TypeSharedPointer resolvedContainerType = containerType;
+		if( resolvedContainerType->kind == semantic::Type::Kind::Optional ) {
+			resolvedContainerType = std::static_pointer_cast<semantic::OptionalType>( resolvedContainerType )->inner;
+		}
+		if( resolvedContainerType == nullptr ) {
+			return false;
+		}
+		if( resolvedContainerType->kind == semantic::Type::Kind::Class ) {
+			semantic::ClassTypeSharedPointer containerClassType = std::dynamic_pointer_cast<semantic::ClassType>( resolvedContainerType );
+			if( containerClassType == nullptr ) {
+				return false;
+			}
+			if( containerClassType->implementsInterface( semantic::qualname::Indexable ) ) {
+				return true;
+			}
+			if( containerClassType->qualified.rfind( semantic::qualname::Indexable, 0 ) == 0 ||
+				containerClassType->name.rfind( semantic::qualname::interfaces::indexable::Name, 0 ) == 0 ) {
+				return true;
+			}
+			return containerClassType->findMethod( semantic::qualname::interfaces::indexable::methods::Set ) != nullptr;
+		}
+		if( resolvedContainerType->kind == semantic::Type::Kind::Interface ) {
+			semantic::InterfaceTypeSharedPointer containerInterfaceType = std::dynamic_pointer_cast<semantic::InterfaceType>( resolvedContainerType );
+			if( containerInterfaceType == nullptr ) {
+				return false;
+			}
+			if( containerInterfaceType->extendsInterface( semantic::qualname::Indexable ) ) {
+				return true;
+			}
+			return containerInterfaceType->findMethod( semantic::qualname::interfaces::indexable::methods::Set ) != nullptr;
+		}
+		return false;
+	}
+	
 	HIRNodeSharedPointer HIRLowering::lowerExpression( const ast::nodes::ExpressionSharedPointer& expression ) {
 		if( expression == nullptr ) {
 			return nullptr;
@@ -1010,6 +1456,22 @@ namespace uranite::ir::hir {
 					expression->source
 				);
 			}
+			case ast::Node::Kind::RegexLiteral: {
+				ast::nodes::RegexLiteralExpression& regexLiteral = static_cast<ast::nodes::RegexLiteralExpression&>( *expression );
+				semantic::TypeSharedPointer regexType = expression->semanticType;
+				if( regexType == nullptr || regexType->kind == semantic::Type::Kind::Error ) {
+					regexType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::regexp::Qualified );
+					if( regexType == nullptr ) {
+						regexType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::regexp::Name );
+					}
+				}
+				return std::make_shared<HIRRegexLiteral>(
+					regexLiteral.pattern,
+					regexLiteral.flags,
+					regexType,
+					expression->source
+				);
+			}
 			case ast::Node::Kind::CharLiteral: {
 				ast::nodes::CharLiteralExpression& charLiteral = static_cast<ast::nodes::CharLiteralExpression&>( *expression );
 				return std::make_shared<HIRCharLiteral>(
@@ -1033,7 +1495,7 @@ namespace uranite::ir::hir {
 					identifierExpression.resolvedSymbol->source != nullptr ) {
 					std::string modulePath = deriveModulePath( identifierExpression.resolvedSymbol->source->filename );
 					if( modulePath.empty() == false ) {
-						hirIdentifier->qualifiedScopeName = fmt::format( "{}.{}", modulePath, identifierExpression.name );
+						hirIdentifier->qualifiedScopeName = fmt::format( "{}.{}", modulePath, identifierExpression.resolvedSymbol->name );
 					}
 				}
 				return hirIdentifier;
@@ -1086,9 +1548,53 @@ namespace uranite::ir::hir {
 			case ast::Node::Kind::CallExpression: {
 				ast::nodes::CallExpression& callExpression = static_cast<ast::nodes::CallExpression&>( *expression );
 				HIRNodeSharedPointer calleeExpression = this->lowerExpression( callExpression.callee );
+				semantic::TypeSharedPointer calleeType = callExpression.callee != nullptr ? callExpression.callee->semanticType : nullptr;
+				if( calleeType == nullptr ) {
+					calleeType = this->inferExpressionType( callExpression.callee );
+				}
+				std::unordered_map<std::string, semantic::TypeSharedPointer> callSubstitutionMap;
+				semantic::FunctionTypeSharedPointer callFunctionType = nullptr;
+				if( calleeType != nullptr && calleeType->kind == semantic::Type::Kind::Function ) {
+					callFunctionType = std::static_pointer_cast<semantic::FunctionType>( calleeType );
+					if( callExpression.typeArguments.empty() == false ) {
+						for( size_t genericIndex = 0; genericIndex < callFunctionType->genericParameterNames.size() && genericIndex < callExpression.typeArguments.size(); genericIndex++ ) {
+							semantic::TypeSharedPointer resolvedTypeArgument = this->resolveTypeNode( callExpression.typeArguments[genericIndex] );
+							if( resolvedTypeArgument != nullptr ) {
+								callSubstitutionMap[callFunctionType->genericParameterNames[genericIndex]] = resolvedTypeArgument;
+							}
+						}
+					}
+				}
+				std::vector<semantic::TypeSharedPointer> positionalParameterTypes;
+				if( calleeType != nullptr && calleeType->kind == semantic::Type::Kind::Function && callFunctionType != nullptr ) {
+					for( const semantic::TypeSharedPointer& parameterType : callFunctionType->parameterTypes ) {
+						positionalParameterTypes.push_back( this->instantiateType( parameterType, callSubstitutionMap ) );
+					}
+				}
+				else if( calleeType != nullptr && calleeType->kind == semantic::Type::Kind::Callable ) {
+					semantic::CallableTypeSharedPointer callableType = std::static_pointer_cast<semantic::CallableType>( calleeType );
+					for( const semantic::TypeSharedPointer& parameterType : callableType->parameterTypes ) {
+						positionalParameterTypes.push_back( parameterType );
+					}
+				}
+				semantic::TypeSharedPointer variadicElementType = nullptr;
+				if( callFunctionType != nullptr && callFunctionType->variadicElementType != nullptr ) {
+					variadicElementType = this->instantiateType( callFunctionType->variadicElementType, callSubstitutionMap );
+				}
 				std::vector<HIRNodeSharedPointer> callArguments;
-				for( const ast::nodes::ExpressionSharedPointer& argument : callExpression.arguments ) {
-					callArguments.push_back( this->lowerExpression( argument ) );
+				for( size_t argumentIndex = 0; argumentIndex < callExpression.arguments.size(); argumentIndex++ ) {
+					HIRNodeSharedPointer loweredArgument = this->lowerExpression( callExpression.arguments[argumentIndex] );
+					semantic::TypeSharedPointer expectedParameterType = nullptr;
+					if( argumentIndex < positionalParameterTypes.size() ) {
+						expectedParameterType = positionalParameterTypes[argumentIndex];
+					}
+					else if( variadicElementType != nullptr ) {
+						expectedParameterType = variadicElementType;
+					}
+					if( expectedParameterType != nullptr ) {
+						loweredArgument = this->coerceToExpectedType( loweredArgument, expectedParameterType );
+					}
+					callArguments.push_back( loweredArgument );
 				}
 				std::shared_ptr<HIRFunctionCall> hirCall = std::make_shared<HIRFunctionCall>(
 					std::move( calleeExpression ),
@@ -1097,16 +1603,79 @@ namespace uranite::ir::hir {
 					expression->source
 				);
 				for( const ast::nodes::KeywordArgument& keywordArgument : callExpression.keywordArguments ) {
-					hirCall->keywordArguments.push_back( { keywordArgument.name, this->lowerExpression( keywordArgument.value ) } );
+					HIRNodeSharedPointer loweredKeywordValue = this->lowerExpression( keywordArgument.value );
+					semantic::TypeSharedPointer keywordExpectedType = nullptr;
+					if( callFunctionType != nullptr ) {
+						for( size_t parameterIndex = 0; parameterIndex < callFunctionType->parameterNames.size(); parameterIndex++ ) {
+							if( callFunctionType->parameterNames[parameterIndex] == keywordArgument.name && parameterIndex < callFunctionType->parameterTypes.size() ) {
+								keywordExpectedType = this->instantiateType( callFunctionType->parameterTypes[parameterIndex], callSubstitutionMap );
+								break;
+							}
+						}
+						if( keywordExpectedType == nullptr ) {
+							for( size_t parameterIndex = 0; parameterIndex < callFunctionType->keywordOnlyParamNames.size(); parameterIndex++ ) {
+								if( callFunctionType->keywordOnlyParamNames[parameterIndex] == keywordArgument.name && parameterIndex < callFunctionType->keywordOnlyParamTypes.size() ) {
+									keywordExpectedType = this->instantiateType( callFunctionType->keywordOnlyParamTypes[parameterIndex], callSubstitutionMap );
+									break;
+								}
+							}
+						}
+					}
+					if( keywordExpectedType != nullptr ) {
+						loweredKeywordValue = this->coerceToExpectedType( loweredKeywordValue, keywordExpectedType );
+					}
+					hirCall->keywordArguments.push_back( { keywordArgument.name, loweredKeywordValue } );
 				}
 				return hirCall;
 			}
 			case ast::Node::Kind::MethodCallExpression: {
 				ast::nodes::MethodCallExpression& methodCallExpression = static_cast<ast::nodes::MethodCallExpression&>( *expression );
 				HIRNodeSharedPointer receiverObject = this->lowerExpression( methodCallExpression.object );
+				semantic::TypeSharedPointer receiverType = methodCallExpression.object != nullptr ? methodCallExpression.object->semanticType : nullptr;
+				if( receiverType == nullptr ) {
+					receiverType = this->inferExpressionType( methodCallExpression.object );
+				}
+				semantic::TypeSharedPointer resolvedReceiverType = receiverType;
+				if( resolvedReceiverType != nullptr && resolvedReceiverType->kind == semantic::Type::Kind::Optional ) {
+					resolvedReceiverType = std::static_pointer_cast<semantic::OptionalType>( resolvedReceiverType )->inner;
+				}
+				std::unordered_map<std::string, semantic::TypeSharedPointer> methodSubstitutionMap = this->typeSubstitutionMap( resolvedReceiverType );
+				semantic::FunctionTypeSharedPointer methodFunctionType = nullptr;
+				semantic::SymbolSharedPointer methodSymbol = methodCallExpression.resolvedMemberSymbol != nullptr
+					? methodCallExpression.resolvedMemberSymbol : methodCallExpression.resolvedSymbol;
+				if( methodSymbol != nullptr && methodSymbol->typeref != nullptr && methodSymbol->typeref->kind == semantic::Type::Kind::Function ) {
+					methodFunctionType = std::static_pointer_cast<semantic::FunctionType>( methodSymbol->typeref );
+					for( size_t genericIndex = 0; genericIndex < methodFunctionType->genericParameterNames.size() && genericIndex < methodCallExpression.typeArguments.size(); genericIndex++ ) {
+						semantic::TypeSharedPointer resolvedTypeArgument = this->resolveTypeNode( methodCallExpression.typeArguments[genericIndex] );
+						if( resolvedTypeArgument != nullptr ) {
+							methodSubstitutionMap[methodFunctionType->genericParameterNames[genericIndex]] = resolvedTypeArgument;
+						}
+					}
+				}
+				std::vector<semantic::TypeSharedPointer> positionalParameterTypes;
+				semantic::TypeSharedPointer variadicElementType = nullptr;
+				if( methodFunctionType != nullptr ) {
+					for( const semantic::TypeSharedPointer& parameterType : methodFunctionType->parameterTypes ) {
+						positionalParameterTypes.push_back( this->instantiateType( parameterType, methodSubstitutionMap ) );
+					}
+					if( methodFunctionType->variadicElementType != nullptr ) {
+						variadicElementType = this->instantiateType( methodFunctionType->variadicElementType, methodSubstitutionMap );
+					}
+				}
 				std::vector<HIRNodeSharedPointer> callArguments;
-				for( const ast::nodes::ExpressionSharedPointer& argument : methodCallExpression.arguments ) {
-					callArguments.push_back( this->lowerExpression( argument ) );
+				for( size_t argumentIndex = 0; argumentIndex < methodCallExpression.arguments.size(); argumentIndex++ ) {
+					HIRNodeSharedPointer loweredArgument = this->lowerExpression( methodCallExpression.arguments[argumentIndex] );
+					semantic::TypeSharedPointer expectedParameterType = nullptr;
+					if( argumentIndex < positionalParameterTypes.size() ) {
+						expectedParameterType = positionalParameterTypes[argumentIndex];
+					}
+					else if( variadicElementType != nullptr ) {
+						expectedParameterType = variadicElementType;
+					}
+					if( expectedParameterType != nullptr ) {
+						loweredArgument = this->coerceToExpectedType( loweredArgument, expectedParameterType );
+					}
+					callArguments.push_back( loweredArgument );
 				}
 				std::shared_ptr<HIRMethodCall> hirMethodCall = std::make_shared<HIRMethodCall>(
 					std::move( receiverObject ),
@@ -1116,17 +1685,94 @@ namespace uranite::ir::hir {
 					expression->source
 				);
 				for( const ast::nodes::KeywordArgument& keywordArgument : methodCallExpression.keywordArguments ) {
-					hirMethodCall->keywordArguments.push_back( { keywordArgument.name, this->lowerExpression( keywordArgument.value ) } );
+					HIRNodeSharedPointer loweredKeywordValue = this->lowerExpression( keywordArgument.value );
+					semantic::TypeSharedPointer keywordExpectedType = nullptr;
+					if( methodFunctionType != nullptr ) {
+						for( size_t parameterIndex = 0; parameterIndex < methodFunctionType->parameterNames.size(); parameterIndex++ ) {
+							if( methodFunctionType->parameterNames[parameterIndex] == keywordArgument.name && parameterIndex < methodFunctionType->parameterTypes.size() ) {
+								keywordExpectedType = this->instantiateType( methodFunctionType->parameterTypes[parameterIndex], methodSubstitutionMap );
+								break;
+							}
+						}
+					}
+					if( keywordExpectedType != nullptr ) {
+						loweredKeywordValue = this->coerceToExpectedType( loweredKeywordValue, keywordExpectedType );
+					}
+					hirMethodCall->keywordArguments.push_back( { keywordArgument.name, loweredKeywordValue } );
 				}
 				return hirMethodCall;
 			}
 			case ast::Node::Kind::MemberAccessExpression: {
 				ast::nodes::MemberAccessExpression& memberAccess = static_cast<ast::nodes::MemberAccessExpression&>( *expression );
+				if( memberAccess.isMethodReference ) {
+					HIRNodeSharedPointer receiverExpression = nullptr;
+					if( memberAccess.methodReferenceIsStatic == false ) {
+						receiverExpression = this->lowerExpression( memberAccess.object );
+					}
+					semantic::TypeSharedPointer methodSignature = nullptr;
+					if( memberAccess.resolvedMemberSymbol != nullptr ) {
+						methodSignature = memberAccess.resolvedMemberSymbol->typeref;
+					}
+					return std::make_shared<HIRMethodReference>(
+						std::move( receiverExpression ),
+						memberAccess.methodReferenceOwnerQualifiedName,
+						memberAccess.member,
+						memberAccess.methodReferenceIsStatic,
+						std::move( methodSignature ),
+						expression->semanticType,
+						expression->source
+					);
+				}
+				if( memberAccess.builtinMetadataValue.has_value() ) {
+					if( memberAccess.object->kind != ast::Node::Kind::SelfExpression &&
+						memberAccess.object->kind != ast::Node::Kind::ParentExpression &&
+						memberAccess.object->kind != ast::Node::Kind::IdentifierExpression ) {
+						this->lowerExpression( memberAccess.object );
+					}
+					semantic::TypeSharedPointer stringType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::string::Name );
+					if( stringType == nullptr ) {
+						stringType = this->semanticAnalyzer.types().getString();
+					}
+					return std::make_shared<HIRStringLiteral>( *memberAccess.builtinMetadataValue, stringType, expression->source );
+				}
+				// Fold ".name" / ".value" on a statically known enum variant.
+				if( ( memberAccess.member == semantic::qualname::fields::Name ||
+					  memberAccess.member == semantic::qualname::fields::Value ) &&
+					memberAccess.object != nullptr &&
+					memberAccess.object->kind == ast::Node::Kind::MemberAccessExpression ) {
+					ast::nodes::MemberAccessExpression& variantAccess = static_cast<ast::nodes::MemberAccessExpression&>( *memberAccess.object );
+					if( variantAccess.object != nullptr && variantAccess.object->kind == ast::Node::Kind::IdentifierExpression ) {
+						std::string enumIdentifierName = static_cast<ast::nodes::IdentifierExpression&>( *variantAccess.object ).name;
+						semantic::TypeSharedPointer enumLookupType = this->semanticAnalyzer.types().lookupType( enumIdentifierName );
+						if( enumLookupType != nullptr && enumLookupType->kind == semantic::Type::Kind::Enum ) {
+							semantic::EnumTypeSharedPointer enumType = std::static_pointer_cast<semantic::EnumType>( enumLookupType );
+							semantic::EnumVariantInfo* variantInfo = enumType->findVariant( variantAccess.member );
+							if( variantInfo != nullptr ) {
+								if( memberAccess.member == semantic::qualname::fields::Name ) {
+									semantic::TypeSharedPointer enumStringType = this->semanticAnalyzer.types().lookupType( semantic::qualname::classes::string::Name );
+									if( enumStringType == nullptr ) {
+										enumStringType = this->semanticAnalyzer.types().getString();
+									}
+									return std::make_shared<HIRStringLiteral>( variantInfo->name, enumStringType, expression->source );
+								}
+								return std::make_shared<HIRIntegerLiteral>(
+									static_cast<uint64_t>( variantInfo->discriminant ),
+									fmt::format( "{}", variantInfo->discriminant ),
+									expression->semanticType,
+									expression->source
+								);
+							}
+						}
+					}
+				}
 				HIRNodeSharedPointer objectExpression = this->lowerExpression( memberAccess.object );
 				bool isPropertyAccess = false;
 				semantic::TypeSharedPointer objectType = memberAccess.object->semanticType;
 				if( objectType == nullptr ) {
 					objectType = this->inferExpressionType( memberAccess.object );
+				}
+				if( objectType != nullptr && objectType->kind == semantic::Type::Kind::Optional ) {
+					objectType = std::static_pointer_cast<semantic::OptionalType>( objectType )->inner;
 				}
 				if( objectType != nullptr ) {
 					semantic::MethodInfo* methodInfo = nullptr;
@@ -1194,10 +1840,6 @@ namespace uranite::ir::hir {
 			}
 			case ast::Node::Kind::ConstructExpression: {
 				ast::nodes::ConstructExpression& constructExpression = static_cast<ast::nodes::ConstructExpression&>( *expression );
-				std::vector<std::pair<std::string, HIRNodeSharedPointer>> constructorFields;
-				for( const std::pair<std::string, ast::nodes::ExpressionSharedPointer>& field : constructExpression.fields ) {
-					constructorFields.push_back( { field.first, this->lowerExpression( field.second ) } );
-				}
 				semantic::TypeSharedPointer constructedType = expression->semanticType;
 				if( constructedType == nullptr && constructExpression.type != nullptr ) {
 					std::string typeName;
@@ -1210,6 +1852,68 @@ namespace uranite::ir::hir {
 					if( typeName.empty() == false ) {
 						constructedType = std::make_shared<semantic::Type>( semantic::Type::Kind::Class, typeName );
 					}
+				}
+				std::unordered_map<std::string, semantic::TypeSharedPointer> constructorSubstitutionMap = this->typeSubstitutionMap( constructedType );
+				semantic::FunctionTypeSharedPointer constructorFunctionType = nullptr;
+				std::vector<semantic::TypeSharedPointer> constructorParameterTypes;
+				if( constructedType != nullptr && constructedType->kind == semantic::Type::Kind::Class ) {
+					semantic::ClassTypeSharedPointer constructorClassType = std::dynamic_pointer_cast<semantic::ClassType>( constructedType );
+					if( constructorClassType == nullptr ) {
+						constructorFunctionType = nullptr;
+					}
+					else {
+					std::vector<semantic::MethodInfo*> constructorCandidates;
+					semantic::ClassTypeSharedPointer constructorWalker = constructorClassType;
+					while( constructorWalker != nullptr && constructorCandidates.empty() ) {
+						constructorCandidates = constructorWalker->findAllMethods( constructorWalker->name );
+						constructorWalker = ( constructorWalker->baseClass != nullptr && constructorWalker->baseClass->kind == semantic::Type::Kind::Class )
+							? std::static_pointer_cast<semantic::ClassType>( constructorWalker->baseClass ) : nullptr;
+					}
+					semantic::MethodInfo* selectedConstructor = nullptr;
+					for( semantic::MethodInfo* candidate : constructorCandidates ) {
+						if( candidate->type == nullptr || candidate->type->kind != semantic::Type::Kind::Function ) {
+							continue;
+						}
+						semantic::FunctionTypeSharedPointer candidateFunction = std::static_pointer_cast<semantic::FunctionType>( candidate->type );
+						if( candidateFunction->parameterTypes.size() == constructExpression.fields.size() ) {
+							selectedConstructor = candidate;
+							break;
+						}
+						if( selectedConstructor == nullptr ) {
+							selectedConstructor = candidate;
+						}
+					}
+					if( selectedConstructor != nullptr ) {
+						constructorFunctionType = std::static_pointer_cast<semantic::FunctionType>( selectedConstructor->type );
+						for( const semantic::TypeSharedPointer& parameterType : constructorFunctionType->parameterTypes ) {
+							constructorParameterTypes.push_back( this->instantiateType( parameterType, constructorSubstitutionMap ) );
+						}
+					}
+					}
+				}
+				std::vector<std::pair<std::string, HIRNodeSharedPointer>> constructorFields;
+				size_t constructorFieldIndex = 0;
+				for( const std::pair<std::string, ast::nodes::ExpressionSharedPointer>& field : constructExpression.fields ) {
+					HIRNodeSharedPointer loweredField = this->lowerExpression( field.second );
+					semantic::TypeSharedPointer expectedFieldType = nullptr;
+					if( constructorFunctionType != nullptr ) {
+						if( field.first.empty() == false ) {
+							for( size_t parameterIndex = 0; parameterIndex < constructorFunctionType->parameterNames.size() && parameterIndex < constructorParameterTypes.size(); parameterIndex++ ) {
+								if( constructorFunctionType->parameterNames[parameterIndex] == field.first ) {
+									expectedFieldType = constructorParameterTypes[parameterIndex];
+									break;
+								}
+							}
+						}
+						if( expectedFieldType == nullptr && constructorFieldIndex < constructorParameterTypes.size() ) {
+							expectedFieldType = constructorParameterTypes[constructorFieldIndex];
+						}
+					}
+					if( expectedFieldType != nullptr ) {
+						loweredField = this->coerceToExpectedType( loweredField, expectedFieldType );
+					}
+					constructorFields.push_back( { field.first, loweredField } );
+					constructorFieldIndex++;
 				}
 				return std::make_shared<HIRConstruct>(
 					constructedType,
@@ -1243,7 +1947,14 @@ namespace uranite::ir::hir {
 					}
 				}
 				hirLambda->returnTypeDescriptor = this->resolveTypeNode( lambdaExpression.returnType );
+				semantic::TypeSharedPointer lambdaReturnType = hirLambda->returnTypeDescriptor;
+				if( lambdaReturnType == nullptr && expression->semanticType != nullptr && expression->semanticType->kind == semantic::Type::Kind::Callable ) {
+					lambdaReturnType = std::static_pointer_cast<semantic::CallableType>( expression->semanticType )->returnType;
+				}
+				semantic::TypeSharedPointer savedLambdaReturnType = this->currentReturnType;
+				this->currentReturnType = lambdaReturnType;
 				hirLambda->lambdaBody = this->lowerStatementBlock( lambdaExpression.body, lambdaExpression.source );
+				this->currentReturnType = savedLambdaReturnType;
 				return hirLambda;
 			}
 			case ast::Node::Kind::MatchExpression: {
@@ -1266,17 +1977,46 @@ namespace uranite::ir::hir {
 			}
 			case ast::Node::Kind::ArrayExpression: {
 				ast::nodes::ArrayExpression& arrayExpression = static_cast<ast::nodes::ArrayExpression&>( *expression );
+				semantic::TypeSharedPointer elementExpectedType = nullptr;
+				if( expression->semanticType != nullptr && expression->semanticType->kind == semantic::Type::Kind::Class ) {
+					semantic::ClassTypeSharedPointer classType = std::static_pointer_cast<semantic::ClassType>( expression->semanticType );
+					if( classType->genericParameters.empty() == false ) {
+						std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator elementSub = classType->typeSubstitutions.find( classType->genericParameters[0]->name );
+						if( elementSub != classType->typeSubstitutions.end() ) {
+							elementExpectedType = elementSub->second;
+						}
+					}
+				}
 				std::vector<HIRNodeSharedPointer> elementExpressions;
 				for( const ast::nodes::ExpressionSharedPointer& element : arrayExpression.elements ) {
-					elementExpressions.push_back( this->lowerExpression( element ) );
+					HIRNodeSharedPointer loweredElement = this->lowerExpression( element );
+					if( elementExpectedType != nullptr ) {
+						loweredElement = this->coerceToExpectedType( loweredElement, elementExpectedType );
+					}
+					elementExpressions.push_back( loweredElement );
 				}
 				return std::make_shared<HIRArrayLiteral>( std::move( elementExpressions ), expression->semanticType, expression->source );
 			}
 			case ast::Node::Kind::TupleExpression: {
 				ast::nodes::TupleExpression& tupleExpression = static_cast<ast::nodes::TupleExpression&>( *expression );
+				semantic::TypeSharedPointer tupleElementExpectedType = nullptr;
+				if( expression->semanticType != nullptr && expression->semanticType->kind == semantic::Type::Kind::Class ) {
+					semantic::ClassTypeSharedPointer tupleClassType = std::static_pointer_cast<semantic::ClassType>( expression->semanticType );
+					if( tupleClassType->genericParameters.empty() == false && tupleClassType->genericParameters[0] != nullptr ) {
+						std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator elementSubstitution =
+							tupleClassType->typeSubstitutions.find( tupleClassType->genericParameters[0]->name );
+						if( elementSubstitution != tupleClassType->typeSubstitutions.end() ) {
+							tupleElementExpectedType = elementSubstitution->second;
+						}
+					}
+				}
 				std::vector<HIRNodeSharedPointer> elementExpressions;
 				for( const ast::nodes::ExpressionSharedPointer& element : tupleExpression.elements ) {
-					elementExpressions.push_back( this->lowerExpression( element ) );
+					HIRNodeSharedPointer loweredElement = this->lowerExpression( element );
+					if( tupleElementExpectedType != nullptr ) {
+						loweredElement = this->coerceToExpectedType( loweredElement, tupleElementExpectedType );
+					}
+					elementExpressions.push_back( loweredElement );
 				}
 				return std::make_shared<HIRTupleLiteral>( std::move( elementExpressions ), expression->semanticType, expression->source );
 			}
@@ -1334,17 +2074,54 @@ namespace uranite::ir::hir {
 			}
 			case ast::Node::Kind::MapLiteralExpression: {
 				ast::nodes::MapLiteralExpression& mapLiteral = static_cast<ast::nodes::MapLiteralExpression&>( *expression );
+				semantic::TypeSharedPointer keyExpectedType = nullptr;
+				semantic::TypeSharedPointer valueExpectedType = nullptr;
+				if( expression->semanticType != nullptr && expression->semanticType->kind == semantic::Type::Kind::Class ) {
+					semantic::ClassTypeSharedPointer classType = std::static_pointer_cast<semantic::ClassType>( expression->semanticType );
+					if( classType->genericParameters.size() >= 2 ) {
+						std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator keySub = classType->typeSubstitutions.find( classType->genericParameters[0]->name );
+						if( keySub != classType->typeSubstitutions.end() ) {
+							keyExpectedType = keySub->second;
+						}
+						std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator valueSub = classType->typeSubstitutions.find( classType->genericParameters[1]->name );
+						if( valueSub != classType->typeSubstitutions.end() ) {
+							valueExpectedType = valueSub->second;
+						}
+					}
+				}
 				std::vector<std::pair<HIRNodeSharedPointer, HIRNodeSharedPointer>> hirEntries;
 				for( const std::pair<ast::nodes::ExpressionSharedPointer, ast::nodes::ExpressionSharedPointer>& entry : mapLiteral.entries ) {
-					hirEntries.push_back( { this->lowerExpression( entry.first ), this->lowerExpression( entry.second ) } );
+					HIRNodeSharedPointer loweredKey = this->lowerExpression( entry.first );
+					HIRNodeSharedPointer loweredValue = this->lowerExpression( entry.second );
+					if( keyExpectedType != nullptr ) {
+						loweredKey = this->coerceToExpectedType( loweredKey, keyExpectedType );
+					}
+					if( valueExpectedType != nullptr ) {
+						loweredValue = this->coerceToExpectedType( loweredValue, valueExpectedType );
+					}
+					hirEntries.push_back( { loweredKey, loweredValue } );
 				}
 				return std::make_shared<HIRMapLiteral>( std::move( hirEntries ), expression->semanticType, expression->source );
 			}
 			case ast::Node::Kind::SetLiteralExpression: {
 				ast::nodes::SetLiteralExpression& setLiteral = static_cast<ast::nodes::SetLiteralExpression&>( *expression );
+				semantic::TypeSharedPointer elementExpectedType = nullptr;
+				if( expression->semanticType != nullptr && expression->semanticType->kind == semantic::Type::Kind::Class ) {
+					semantic::ClassTypeSharedPointer classType = std::static_pointer_cast<semantic::ClassType>( expression->semanticType );
+					if( classType->genericParameters.empty() == false ) {
+						std::unordered_map<std::string, semantic::TypeSharedPointer>::const_iterator elementSub = classType->typeSubstitutions.find( classType->genericParameters[0]->name );
+						if( elementSub != classType->typeSubstitutions.end() ) {
+							elementExpectedType = elementSub->second;
+						}
+					}
+				}
 				std::vector<HIRNodeSharedPointer> elementExpressions;
 				for( const ast::nodes::ExpressionSharedPointer& element : setLiteral.elements ) {
-					elementExpressions.push_back( this->lowerExpression( element ) );
+					HIRNodeSharedPointer loweredElement = this->lowerExpression( element );
+					if( elementExpectedType != nullptr ) {
+						loweredElement = this->coerceToExpectedType( loweredElement, elementExpectedType );
+					}
+					elementExpressions.push_back( loweredElement );
 				}
 				return std::make_shared<HIRSetLiteral>( std::move( elementExpressions ), expression->semanticType, expression->source );
 			}

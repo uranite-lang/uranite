@@ -127,7 +127,7 @@ namespace uranite::semantic {
 			
 			void importModuleTypes( const std::unordered_map<std::string, TypeSharedPointer>& types );
 			void importModuleSymbols( const std::unordered_map<std::string, std::vector<SymbolSharedPointer>>& symbols );
-			void setUserImportScope( const std::string& sourceFile, const std::unordered_set<std::string>& importedIdentifiers );
+			void setModuleImportScopes( const std::unordered_map<std::string, ModuleImportScope>& moduleImportScopes );
 			std::unordered_map<std::string, TypeSharedPointer> getRegisteredTypes() const;
 			std::unordered_map<std::string, std::vector<SymbolSharedPointer>> getRegisteredSymbols() const;
 			bool analyzeModuleRegistration( ast::nodes::Program& program );
@@ -155,6 +155,17 @@ namespace uranite::semantic {
 			
 			/** @brief Resolves an AST TypeNode to its semantic Type representation. */
 			TypeSharedPointer resolveTypeFromNode( const ast::nodes::TypeNodeSharedPointer& typeNode );
+			
+			/**
+			 * @brief Replaces generic parameter placeholders within a type by their concrete substitutions.
+			 *
+			 * This is the public entry point used by later compiler stages (such as HIR lowering) that
+			 * need to reason about the instantiated form of a parameter or return type.
+			 * @param type The possibly-generic type to instantiate.
+			 * @param substitutionMap Mapping of generic parameter names to their concrete types.
+			 * @return The substituted type, or the original type when no substitution applies.
+			 */
+			TypeSharedPointer substituteGenerics( TypeSharedPointer type, const std::unordered_map<std::string, TypeSharedPointer>& substitutionMap );
 		
 		private:
 			
@@ -224,6 +235,65 @@ namespace uranite::semantic {
 			TypeSharedPointer analyzeIdentifierExpression( ast::nodes::IdentifierExpression& expression );
 			
 			/**
+			 * @brief Detects a runtime (non-symbol) function value flowing into a Callable target,
+			 *        which strict Function <-> Callable narrowing rejects (only compile-time
+			 *        Uranite free/static function symbols, lambdas, method references, None, and
+			 *        existing Callable values may convert to Callable).
+			 * @param targetType The expected Callable target type.
+			 * @param valueExpression The value expression being converted.
+			 * @param valueType The analyzed type of the value expression.
+			 * @return True when the conversion must be rejected.
+			 */
+			bool isRejectedCallableConversion( const TypeSharedPointer& targetType, const ast::nodes::ExpressionSharedPointer& valueExpression, const TypeSharedPointer& valueType );
+			
+			/**
+			 * @brief Recursively determines whether sourceType may narrow to targetType
+			 *        when targetType is a Callable. Allowed sources are an existing
+			 *        Callable assignable to targetType, an Optional whose inner type
+			 *        passes this check, or a Union containing at least one member
+			 *        that is a Callable assignable to targetType.
+			 * @param sourceType The analyzed type of the source value.
+			 * @param targetType The expected Callable target type.
+			 * @return True when the source may narrow to the target Callable.
+			 */
+			bool isCallableNarrowingCompatible( const TypeSharedPointer& sourceType, const TypeSharedPointer& targetType );
+			
+			/**
+			 * @brief Detects forbidden implicit narrowing: expectedType is a Callable
+			 *        while actualType is an Optional or Union. Such sources must use an
+			 *        explicit `as Callable<...>` cast to convert.
+			 * @param expectedType The expected (target) type.
+			 * @param actualType The analyzed type of the source value.
+			 * @return True when the source would implicitly narrow to the Callable target.
+			 */
+			bool isForbiddenImplicitCallableNarrowing( const TypeSharedPointer& expectedType, const TypeSharedPointer& actualType );
+			
+			/**
+			 * @brief Compatibility check used at argument/assignment/return sites:
+			 *        true iff not forbidden and (Registry::isAssignable or
+			 *        isCallableSymbolAssignable accepts the conversion).
+			 * @param expectedType The expected (target) type.
+			 * @param argumentExpression The argument expression, or nullptr when not applicable.
+			 * @param actualType The analyzed type of the source value.
+			 * @return True when the conversion is implicitly acceptable.
+			 */
+			bool isExpectedTypeCompatibleWithArgument( const TypeSharedPointer& expectedType, const ast::nodes::ExpressionSharedPointer& argumentExpression, const TypeSharedPointer& actualType );
+			
+			/**
+			 * @brief Explicit compile-time-symbol Function -> Callable conversion check.
+			 *        Registry::isAssignable deliberately rejects Function -> Callable; this
+			 *        helper is used only at semantic expression-checking sites after the
+			 *        source is proven to be a compile-time non-extern Uranite function
+			 *        symbol, a lambda, or an existing Callable value.
+			 * @param targetType The expected Callable target type.
+			 * @param valueExpression The value expression being converted, or nullptr when
+			 *        the caller already verified a compile-time function symbol.
+			 * @param valueType The analyzed type of the value expression.
+			 * @return True when the conversion is a legal compile-time-symbol conversion.
+			 */
+			bool isCallableSymbolAssignable( const TypeSharedPointer& targetType, const ast::nodes::ExpressionSharedPointer& valueExpression, const TypeSharedPointer& valueType );
+			
+			/**
 			 * @brief Analyzes an if-conditional statement.
 			 * @param statement The if-statement node.
 			 */
@@ -260,6 +330,14 @@ namespace uranite::semantic {
 			 * @return The type of the member.
 			 */
 			TypeSharedPointer analyzeMemberAccessExpression( ast::nodes::MemberAccessExpression& expression );
+			
+			/**
+			 * @brief Resolves a builtin metadata member access into its compile-time String value.
+			 * @param expression The member access expression node.
+			 * @param receiverType The resolved type of the accessed receiver.
+			 * @return The String type holding the metadata value.
+			 */
+			TypeSharedPointer analyzeMetadataMemberAccess( ast::nodes::MemberAccessExpression& expression, TypeSharedPointer receiverType );
 			
 			/**
 			 * @brief Resolves a method call expression.
@@ -357,6 +435,13 @@ namespace uranite::semantic {
 			void computeMemoryLayout( ClassTypeSharedPointer classType );
 			
 			/**
+			 * @brief Reports whether the given member name is a builtin metadata field.
+			 * @param name The member name to check.
+			 * @return True when the name is `__name__`, `__package__`, or `__qualified__`.
+			 */
+			bool isReservedMetadataName( const std::string& name ) const;
+			
+			/**
 			 * @brief Removes the current scope and returns to the parent scope.
 			 */
 			void popScope();
@@ -385,6 +470,47 @@ namespace uranite::semantic {
 			 */
 			void pushScope( Scope::Kind kind );
 			
+			/*
+			 * Returns true when a promoted constructor parameter would
+			 * duplicate a field of the class, a trait-provided field, or an
+			 * inherited field from any ancestor class.
+			 */
+			bool promotedFieldConflicts( const ClassTypeSharedPointer& classType, const std::string& fieldName );
+			
+			/**
+			 * @brief Reports an error for every promoted parameter declared outside a constructor.
+			 * @param declaration The function declaration whose parameters are validated.
+			 */
+			void validateConstructorPromotion( ast::nodes::FunctionDeclaration& declaration );
+			
+			/**
+			 * @brief Reports an error for parameters declared on a property.
+			 * @param declaration The property declaration whose parameters are validated.
+			 */
+			void validatePropertyDeclaration( ast::nodes::FunctionDeclaration& declaration );
+			
+			/**
+			 * @brief Reports an error when a property is used as an assignment target.
+			 * @param expression The member access used as the assignment target.
+			 */
+			void rejectPropertyAssignment( ast::nodes::MemberAccessExpression& expression );
+			
+			/**
+			 * @brief Reports an error when a property is invoked with call syntax.
+			 * @param methodInformation The resolved method metadata.
+			 * @param methodName The member name as written at the call site.
+			 * @param source The call source location.
+			 * @return True when the member is a property and a diagnostic was emitted.
+			 */
+			bool rejectPropertyCall( const MethodInfo& methodInformation, const std::string& methodName, const lookup::SourceSharedPointer& source );
+			
+			/**
+			 * @brief Collects the fields a constructor initializes, directly or through control-flow bodies.
+			 * @param constructor The constructor function declaration to scan.
+			 * @param initializedFieldNames Set updated with promoted parameters and `self.field` assignment targets.
+			 */
+			void collectConstructorInitializedFields( ast::nodes::FunctionDeclaration& constructor, std::unordered_set<std::string>& initializedFieldNames );
+			
 			/**
 			 * @brief Performs the first pass registration of type declarations.
 			 * @param declaration The declaration shared pointer.
@@ -403,7 +529,7 @@ namespace uranite::semantic {
 			 * @param name The name of the type.
 			 * @return The resolved TypeSharedPointer.
 			 */
-			TypeSharedPointer resolveTypeByName( const std::string& name );
+			TypeSharedPointer resolveTypeByName( const std::string& name ) const;
 			
 			TypeSharedPointer monomorphizeGenericType( const std::string& baseName, const std::vector<TypeSharedPointer>& typeArgs, const lookup::SourceSharedPointer& source );
 			std::string semanticTypeToRegistryName( const TypeSharedPointer& type );
@@ -430,6 +556,13 @@ namespace uranite::semantic {
 			 */
 			void validateInterfaceImplementation( TypeSharedPointer implementationType, TypeSharedPointer interfaceType, const lookup::SourceSharedPointer& source );
 			
+			/**
+			 * @brief Reports a user declaration that collides with a builtin metadata name.
+			 * @param name The declared identifier name.
+			 * @param source The source location of the declaration.
+			 */
+			void validateReservedMetadataName( const std::string& name, const lookup::SourceSharedPointer& source );
+			
 			/** @brief The position in the source code where code completion was triggered. */
 			lookup::SourceSharedPointer completionPosition;
 			
@@ -441,6 +574,9 @@ namespace uranite::semantic {
 			
 			/** @brief The expected return type of the function currently being analyzed. */
 			TypeSharedPointer currentReturnType;
+			
+			/** @brief Expected type hint used for target-typed expression resolution (e.g. method references). */
+			TypeSharedPointer expectedTypeHint;
 			
 			ScopeSharedPointer currentScope;
 			ScopeSharedPointer globalScope_;
@@ -463,10 +599,20 @@ namespace uranite::semantic {
 			/** @brief Checks if a name is a known generic parameter of any registered type or function. */
 			bool isKnownGenericParameterName( const std::string& name ) const;
 			
+			/**
+			 * @brief Prefers symbols declared in, or imported by, the module currently being analyzed.
+			 * @param identifierName The identifier being resolved.
+			 * @param candidates All symbols resolved for that identifier name.
+			 * @return The preferred subset when non-empty, otherwise the original candidates.
+			 */
+			std::vector<SymbolSharedPointer> preferLocalModuleSymbols( const std::string& identifierName, const std::vector<SymbolSharedPointer>& candidates ) const;
+			
 			/** @brief The registry containing all known primitive and user-defined types. */
 			Registry typeRegistry;
 			
-			std::string userSourceFile_;
+			std::unordered_map<std::string, ModuleImportScope> moduleImportScopes_;
+			std::string currentSourceFile_;
+			std::unordered_map<std::string, std::unordered_set<std::string>> currentImportOrigins_;
 			std::unordered_set<std::string> userImportedIdentifiers_;
 			bool isInUserCode_ = false;
 			bool isAnalyzingAssignTarget_ = false;

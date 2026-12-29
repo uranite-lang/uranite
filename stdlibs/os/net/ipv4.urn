@@ -1,11 +1,12 @@
+
 #
 # @author hxAri (hxari)
-# @create 2026-05-09 05:00
-# @update 2026-06-21 01:44
+# @create 2026-12-03 00:00
+# @update 2026-12-04 00:20
 # @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/os/net/ipv4.urn
 #
 # Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
-# Uranite Licence under GNU General Public Licence v3
+# Uranite License under GNU General Public License v3
 #
 # Provides IPv4 Layer 3 packet header representation, address manipulation utilities, and a longest-prefix-match routing table for kernel networking.
 #
@@ -229,7 +230,7 @@ public class Ipv4Header:
         
         if self.ttl <= 1:
             return False
-        self.ttl = self.ttl - 1
+        self.ttl--
         return True
 
 public class RoutingTable:
@@ -301,7 +302,7 @@ public class RoutingTable:
                 self.gateways.set( slotIndex, gateway )
                 self.interfaces.set( slotIndex, iface )
                 self.metrics.set( slotIndex, metric )
-                self.count = self.count + 1
+                self.count++
                 return True
             slotIndex = slotIndex + 1
         return False
@@ -329,7 +330,7 @@ public class RoutingTable:
                 self.metrics.set( slotIndex, self.metrics.get( last ) )
                 self.networks.set( last, 0 )
                 self.masks.set( last, 0 )
-                self.count = self.count - 1
+                self.count--
                 return True
             slotIndex = slotIndex + 1
         return False

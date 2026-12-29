@@ -25,12 +25,14 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "uranite/ast/node.hpp"
 #include "uranite/compiler/option.hpp"
 #include "uranite/diagnostic/diagnostic.hpp"
 #include "uranite/lookup/source-provider.hpp"
+#include "uranite/semantic/scope.hpp"
 #include "uranite/semantic/symbol.hpp"
 #include "uranite/semantic/typeref.hpp"
 
@@ -40,6 +42,7 @@ namespace uranite::compiler {
 		ast::nodes::ProgramSharedPointer program;
 		std::string packageName;
 		std::string canonicalPath;
+		std::string sourceFile;
 		std::set<std::string> exportedEntities;
 		std::unordered_map<std::string, ast::AccessModifier> entityAccessMap;
 		std::unordered_map<std::string, semantic::TypeSharedPointer> analyzedTypes;
@@ -91,6 +94,37 @@ namespace uranite::compiler {
 			
 			/** @brief Iterates through all import declarations to resolve external dependencies. */
 			bool resolveImports( ast::nodes::Program& program );
+			
+			/**
+			 * @brief Collects the identifiers visible to one source module from its own imports and declarations.
+			 *
+			 * @param moduleProgram The parsed module program.
+			 * @param sourceFile The source filename recorded on that module's declarations.
+			 * @param scope Set populated with visible identifiers.
+			 * @return False when the module uses a wildcard import and must not be restricted.
+			 */
+			bool collectModuleImportScope( ast::nodes::Program& moduleProgram, const std::string& sourceFile, semantic::ModuleImportScope& scope );
+			
+			/**
+			 * @brief Records an imported identifier and the source file of the module that provides it.
+			 *
+			 * @param identifierName The name bound in the importing module (alias when present).
+			 * @param modulePath The import path used to load the module.
+			 * @param scope Scope receiving the identifier and its origin.
+			 */
+			void recordImportOrigin( const std::string& identifierName, const std::vector<std::string>& modulePath, semantic::ModuleImportScope& scope );
+			
+			/**
+			 * @brief Fully analyzes declarations from loaded modules that were not merged into the root program.
+			 *
+			 * Merged declarations are already checked by the root analyzer. Declarations that
+			 * no import pulled into the root program would otherwise only be registered, so
+			 * each module gets one additional analysis pass over its unmerged declarations.
+			 *
+			 * @param rootProgram The merged root program that was already analyzed.
+			 * @param moduleImportScopes Per-source import scopes used by the pass.
+			 */
+			void analyzeUnmergedModuleDeclarations( ast::nodes::Program& rootProgram, const std::unordered_map<std::string, semantic::ModuleImportScope>& moduleImportScopes );
 			
 			/** @brief Resolves a logical module path into an absolute file system path. */
 			std::string resolveModulePath( const std::vector<std::string>& modulePath );

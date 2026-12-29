@@ -257,6 +257,11 @@ namespace uranite::ir::hir {
 				this->outputStream << " \"" << literal.stringValue << "\"" << std::endl;
 				break;
 			}
+			case HIRNodeKind::RegexLiteral: {
+				HIRRegexLiteral& literal = static_cast<HIRRegexLiteral&>( *node );
+				this->outputStream << " /" << literal.patternValue << "/" << literal.flagsValue << std::endl;
+				break;
+			}
 			case HIRNodeKind::Identifier: {
 				HIRIdentifier& identifier = static_cast<HIRIdentifier&>( *node );
 				this->outputStream << " \"" << identifier.identifierName << "\"" << std::endl;
@@ -351,11 +356,13 @@ namespace uranite::ir::hir {
 			case HIRNodeKind::FloatLiteral: return "FloatLiteral";
 			case HIRNodeKind::BooleanLiteral: return "BooleanLiteral";
 			case HIRNodeKind::StringLiteral: return "StringLiteral";
+		case HIRNodeKind::RegexLiteral: return "RegexLiteral";
 			case HIRNodeKind::CharLiteral: return "CharLiteral";
 			case HIRNodeKind::NoneLiteral: return "NoneLiteral";
 			case HIRNodeKind::Identifier: return "Identifier";
 			case HIRNodeKind::SelfReference: return "SelfReference";
 			case HIRNodeKind::ParentReference: return "ParentReference";
+			case HIRNodeKind::BoxUnion: return "BoxUnion";
 			case HIRNodeKind::BinaryOperation: return "BinaryOperation";
 			case HIRNodeKind::UnaryOperation: return "UnaryOperation";
 			case HIRNodeKind::FunctionCall: return "FunctionCall";
@@ -369,10 +376,13 @@ namespace uranite::ir::hir {
 			case HIRNodeKind::MoveTransfer: return "MoveTransfer";
 			case HIRNodeKind::AddressOf: return "AddressOf";
 			case HIRNodeKind::Lambda: return "Lambda";
+			case HIRNodeKind::MethodReference: return "MethodReference";
 			case HIRNodeKind::Await: return "Await";
 			case HIRNodeKind::Yield: return "Yield";
 			case HIRNodeKind::MatchExpression: return "MatchExpression";
 			case HIRNodeKind::ArrayLiteral: return "ArrayLiteral";
+			case HIRNodeKind::MapLiteral: return "MapLiteral";
+			case HIRNodeKind::SetLiteral: return "SetLiteral";
 			case HIRNodeKind::TupleLiteral: return "TupleLiteral";
 			case HIRNodeKind::TypeReference: return "TypeReference";
 			case HIRNodeKind::InstanceOf: return "InstanceOf";

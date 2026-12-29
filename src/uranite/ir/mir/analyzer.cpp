@@ -18,6 +18,7 @@
 //
 
 #include <algorithm>
+#include <functional>
 
 #include "uranite/ir/mir/analyzer.hpp"
 
@@ -70,7 +71,7 @@ namespace uranite::ir::mir {
 				continue;
 			}
 			const MIRInstruction& lastInstruction = basicBlock->blockInstructions.back();
-			auto addEdge = [&]( MIRBlockIdentifier targetIdentifier ) {
+			std::function<void( MIRBlockIdentifier )> addEdge = [&]( MIRBlockIdentifier targetIdentifier ) {
 				if( targetIdentifier == INVALID_BLOCK_IDENTIFIER ||
 					targetIdentifier >= functionDefinition.controlFlowBlocks.size() ||
 					functionDefinition.controlFlowBlocks[targetIdentifier] == nullptr ) {
@@ -100,8 +101,10 @@ namespace uranite::ir::mir {
 					addEdge( lastInstruction.landingPadTarget );
 					break;
 				case MIRInstructionKind::ThrowException:
+				case MIRInstructionKind::ResumeException:
 					addEdge( lastInstruction.landingPadTarget );
 					break;
+				case MIRInstructionKind::MakeClosure:
 				case MIRInstructionKind::ReturnValue:
 				case MIRInstructionKind::Unreachable:
 					break;
