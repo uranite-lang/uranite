@@ -1,42 +1,38 @@
+
+#
+# @author hxAri (hxari)
+# @create -
+# @update 2026-12-05 12:15
+# @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/ffi/errors.urn
+#
+# Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
+# Uranite License under GNU General Public License v3
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+
 package uranite.ffi.errors
 
 from uranite.errors.error import Error
 
-public class FFIError extends Error:
-
-    public function FFIError( self, String message, I64 code, ?Error cause = None ) -> Void:
-        """
-        Construct an FFI error with a descriptive message.
-
-        Parameters:
-            message (String):
-                Human-readable description of the FFI failure.
-            code (I64):
-                Numeric error code, 0 for generic FFI errors.
-            cause (?Error):
-                Optional chained error, or None.
-
-        Complexity:
-            Time: O(1)
-            Space: O(1)
-        """
-        parent( message, code, cause )
+public class FFIError extends Error;
 
 public class LibraryLoadError extends FFIError:
+    
     """
     Raised when a dynamic library cannot be loaded.
 
     Typically caused by a missing shared object file, invalid path,
     or unresolved symbol dependencies within the library.
-
-    Complexity:
-        Time: O(1)
-        Space: O(1)
     """
 
-    public String libraryPath
-
-    public function LibraryLoadError( self, String libraryPath, String systemError ) -> Void:
+    public function LibraryLoadError( self, public Readonly String libraryPath, String systemError ) -> Void:
         """
         Construct a LibraryLoadError from the library path and system error message.
 
@@ -50,22 +46,38 @@ public class LibraryLoadError extends FFIError:
             Time: O(1)
             Space: O(1)
         """
+        
         parent( systemError, 0, None )
-        self.libraryPath = libraryPath
+
+public class CStringError extends FFIError:
+    
+    """
+    Raised when a Uranite String cannot be marshalled to or from a C string,
+    such as when the source contains an embedded NUL byte.
+    """
+    
+    public function CStringError( self, String message ) -> Void:
+        
+        """
+        Construct a CStringError from a diagnostic message.
+
+        Parameters:
+            message (String):
+                Description of the marshalling failure.
+
+        Complexity:
+            Time: O(1)
+            Space: O(1)
+        """
+        
+        parent( message, 0, None )
 
 public class SymbolNotFoundError extends FFIError:
-    """
-    Raised when a named symbol cannot be resolved within a loaded dynamic library.
-
-    Complexity:
-        Time: O(1)
-        Space: O(1)
-    """
-
-    public String symbolName
-    public String libraryPath
-
-    public function SymbolNotFoundError( self, String symbolName, String libraryPath ) -> Void:
+    
+    """ Raised when a named symbol cannot be resolved within a loaded dynamic library """
+    
+    public function SymbolNotFoundError( self, public Readonly String symbolName, public Readonly String libraryPath ) -> Void:
+        
         """
         Construct a SymbolNotFoundError from the symbol name and library path.
 
@@ -79,6 +91,5 @@ public class SymbolNotFoundError extends FFIError:
             Time: O(1)
             Space: O(1)
         """
+        
         parent( symbolName, 0, None )
-        self.symbolName = symbolName
-        self.libraryPath = libraryPath

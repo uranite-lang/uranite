@@ -27,8 +27,17 @@ static const uint64_t URANITE_EXCEPTION_CLASS = 0x4145544852000000ULL;
 
 #define URANITE_MAX_STACK_FRAMES 4096
 
-static UraniteStackFrame uranite_frame_stack[URANITE_MAX_STACK_FRAMES];
-static int uranite_frame_depth = 0;
+/* Per-thread shadow stack and depth.
+   sizeof(UraniteStackFrame) == 32 bytes, so the stack is 32 * 4096 = 128 KiB
+   per thread. Direct _Thread_local storage is chosen over a lazy heap block
+   behind pthread_key_t: push/pop and the unhandled-exception report path
+   never allocate or lock, a foreign pthread starts zero-initialised with no
+   runtime-init call (Phase 3 callbacks included), the C library reclaims the
+   TLS block at thread exit, and no pthread dependency enters this runtime
+   (the 128 KiB is virtual TLS; only pages up to the live depth are faulted
+   in, since frames grow from index 0). */
+static _Thread_local UraniteStackFrame uranite_frame_stack[URANITE_MAX_STACK_FRAMES];
+static _Thread_local int uranite_frame_depth = 0;
 
 void __uranite_push_frame( const char* file, int64_t line, int64_t column, const char* function ) {
     if( uranite_frame_depth < URANITE_MAX_STACK_FRAMES ) {
@@ -44,6 +53,14 @@ void __uranite_push_frame( const char* file, int64_t line, int64_t column, const
 void __uranite_pop_frame( void ) {
     if( uranite_frame_depth > 0 ) {
         uranite_frame_depth--;
+    }
+}
+
+void __uranite_set_frame_location( int64_t line, int64_t column ) {
+    if( uranite_frame_depth > 0 ) {
+        UraniteStackFrame* frame = &uranite_frame_stack[uranite_frame_depth - 1];
+        frame->line = line;
+        frame->column = column;
     }
 }
 
@@ -68,6 +85,7 @@ void __uranite_restore_frames_to( int64_t targetDepth ) {
 }
 
 static void uranite_exception_cleanup( _Unwind_Reason_Code reason, struct _Unwind_Exception* exc ) {
+    (void)reason;
     free( exc );
 }
 
@@ -231,6 +249,21 @@ void __uranite_rethrow( void* unwind_exception_ptr ) {
     abort();
 }
 
+void __uranite_reraise( void* unwind_exception_ptr ) {
+    UraniteException* exc = (UraniteException*)unwind_exception_ptr;
+    /* Restart the search from the current frame instead of resuming.
+       _Unwind_Resume keeps the handler-frame marker recorded by the first
+       search phase, which points at the frame that just ran its cleanup;
+       a caller in another function that actually catches the exception
+       would then never be recognised. Zeroing the private fields is the
+       same recipe the C++ ABI uses to rethrow an in-flight exception. */
+    exc->header.private_1 = 0;
+    exc->header.private_2 = 0;
+    _Unwind_RaiseException( &exc->header );
+    report_unhandled_exception( exc->uraniteObject, exc->typeName );
+    abort();
+}
+
 void __uranite_end_catch( void* unwind_exception_ptr ) {
     free( unwind_exception_ptr );
 }
@@ -271,7 +304,7 @@ static uintptr_t read_uleb128( const uint8_t** p ) {
     return result;
 }
 
-static intptr_t read_sleb128( const uint8_t** p ) {
+static __attribute__(( unused )) intptr_t read_sleb128( const uint8_t** p ) {
     intptr_t result = 0;
     int shift = 0;
     uint8_t byte;
@@ -291,6 +324,7 @@ _Unwind_Reason_Code __uranite_personality_v0(
     int version, _Unwind_Action actions, uint64_t exceptionClass,
     struct _Unwind_Exception* exceptionObject, struct _Unwind_Context* context
 ) {
+    (void)exceptionClass;
     if( version != 1 ) {
         return _URC_FATAL_PHASE1_ERROR;
     }

@@ -18,6 +18,7 @@
 //
 
 #include <algorithm>
+#include <functional>
 #include <set>
 
 #include "uranite/semantic/typeref.hpp"
@@ -129,7 +130,7 @@ namespace uranite::semantic {
 		if( target->kind == Type::Kind::Class && source->kind == Type::Kind::Class ) {
 			ClassTypeSharedPointer targetClassType = std::static_pointer_cast<ClassType>( target );
 			ClassTypeSharedPointer sourceClassType = std::static_pointer_cast<ClassType>( source );
-			auto checkGenericCompatibility = [&]( const ClassTypeSharedPointer& targetCls, const ClassTypeSharedPointer& sourceCls ) -> bool {
+			std::function<bool( const ClassTypeSharedPointer&, const ClassTypeSharedPointer& )> checkGenericCompatibility = [&]( const ClassTypeSharedPointer& targetCls, const ClassTypeSharedPointer& sourceCls ) -> bool {
 				if( targetCls->genericParameters.empty() == false && sourceCls->genericParameters.empty() == false ) {
 					if( targetCls->genericParameters.size() != sourceCls->genericParameters.size() ) {
 						return false;
@@ -515,32 +516,6 @@ namespace uranite::semantic {
 				return true;
 			}
 		}
-		if( target->kind == Type::Kind::Callable && source->kind == Type::Kind::Function ) {
-			CallableTypeSharedPointer targetCallableType = std::static_pointer_cast<CallableType>( target );
-			FunctionTypeSharedPointer sourceFunctionType = std::static_pointer_cast<FunctionType>( source );
-			if( targetCallableType->parameterTypes.size() != sourceFunctionType->parameterTypes.size() ) {
-				return false;
-			}
-			for( size_t parameterIndex = 0; parameterIndex < targetCallableType->parameterTypes.size(); parameterIndex++ ) {
-				if( this->isAssignable( targetCallableType->parameterTypes[parameterIndex],sourceFunctionType->parameterTypes[parameterIndex] ) == false ) {
-					return false;
-				}
-			}
-			return this->isAssignable( targetCallableType->returnType,sourceFunctionType->returnType );
-		}
-		if( target->kind == Type::Kind::Function && source->kind == Type::Kind::Callable ) {
-			FunctionTypeSharedPointer targetFunctionType = std::static_pointer_cast<FunctionType>( target );
-			CallableTypeSharedPointer sourceCallableType = std::static_pointer_cast<CallableType>( source );
-			if( targetFunctionType->parameterTypes.size() != sourceCallableType->parameterTypes.size() ) {
-				return false;
-			}
-			for( size_t parameterIndex = 0; parameterIndex < targetFunctionType->parameterTypes.size(); parameterIndex++ ) {
-				if( this->isAssignable( targetFunctionType->parameterTypes[parameterIndex],sourceCallableType->parameterTypes[parameterIndex] ) == false ) {
-					return false;
-				}
-			}
-			return this->isAssignable( targetFunctionType->returnType,sourceCallableType->returnType );
-		}
 		if( target->kind == Type::Kind::Callable && source->kind == Type::Kind::Callable ) {
 			CallableTypeSharedPointer targetCallableType = std::static_pointer_cast<CallableType>( target );
 			CallableTypeSharedPointer sourceCallableType = std::static_pointer_cast<CallableType>( source );
@@ -625,8 +600,8 @@ namespace uranite::semantic {
 		return this->lookupPrimitive( name );
 	}
 	
-	TypeSharedPointer Registry::makeArray( TypeSharedPointer element, int64_t size ) {
-		return std::make_shared<ArrayType>( std::move( element ), size );
+	TypeSharedPointer Registry::makeArray( TypeSharedPointer element ) {
+		return std::make_shared<ArrayType>( std::move( element ) );
 	}
 	
 	TypeSharedPointer Registry::makeCallable( TypeSharedPointer returnType, std::vector<TypeSharedPointer> parameters ) {

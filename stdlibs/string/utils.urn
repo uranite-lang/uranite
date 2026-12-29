@@ -1,0 +1,233 @@
+
+#
+# @author hxAri (hxari)
+# @create 2026-12-03 00:00
+# @update 2026-12-14 00:00
+# @github https://github.com/uranite-lang/uranite/blob/prod/stdlibs/string/utils.urn
+#
+# Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
+# Uranite License under GNU General Public License v3
+#
+# Common string utility functions. The canonical implementations of the
+# substring search, trimming, repetition, splitting, and replacement helpers
+# live in uranite.functions.builtin; this module re-exports them alongside the
+# utilities that are unique to the high-level string API.
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# any later version.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program. If not, see <https://www.gnu.org/licenses/>.
+#
+
+package uranite.string.utils
+
+from uranite.collection.array-list import ArrayList
+from uranite.functions.builtin import {
+	contains,
+	endsWith,
+	indexOf,
+	padEnd,
+	padStart,
+	repeat,
+	replace,
+	split,
+	startsWith,
+	trim
+}
+from uranite.string.builder import StringBuilder
+
+public function isEmpty( String value ) -> Boolean:
+
+	"""
+	Check whether a string is empty.
+
+	Parameters:
+		value (String):
+			String to check.
+
+	Returns:
+		Boolean:
+			True when the string length is zero.
+
+	Complexity:
+		Time: O(1)
+		Space: O(1)
+	"""
+
+	return value.length() == 0
+
+public function isBlank( String value ) -> Boolean:
+
+	"""
+	Check whether a string is empty or contains only whitespace.
+
+	Parameters:
+		value (String):
+			String to check.
+
+	Returns:
+		Boolean:
+			True when the string has no non-whitespace characters.
+
+	Complexity:
+		Time: O(n)
+		Space: O(1)
+	"""
+
+	I64 index = 0
+	while index < value.length():
+		String ch = value.substring( index, index + 1 )
+		if ch != " " and ch != "\t" and ch != "\n" and ch != "\r":
+			return False
+		index = index + 1
+	return True
+
+public function trimStart( String value ) -> String:
+
+	"""
+	Remove leading whitespace.
+
+	Parameters:
+		value (String):
+			Input string.
+
+	Returns:
+		String:
+			String without leading whitespace.
+
+	Complexity:
+		Time: O(n)
+		Space: O(n)
+	"""
+
+	I64 index = 0
+	while index < value.length():
+		String ch = value.substring( index, index + 1 )
+		if ch != " " and ch != "\t" and ch != "\n" and ch != "\r":
+			return value.substring( index, value.length() )
+		index = index + 1
+	return ""
+
+public function trimEnd( String value ) -> String:
+
+	"""
+	Remove trailing whitespace.
+
+	Parameters:
+		value (String):
+			Input string.
+
+	Returns:
+		String:
+			String without trailing whitespace.
+
+	Complexity:
+		Time: O(n)
+		Space: O(n)
+	"""
+
+	I64 index = value.length() - 1
+	while index >= 0:
+		String ch = value.substring( index, index + 1 )
+		if ch != " " and ch != "\t" and ch != "\n" and ch != "\r":
+			return value.substring( 0, index + 1 )
+		index = index - 1
+	return ""
+
+public function padLeft( String value, I64 totalLength, String padChar ) -> String:
+
+	"""
+	Pad a string on the left to a target length.
+
+	Parameters:
+		value (String):
+			Input string.
+		totalLength (I64):
+			Desired minimum length.
+		padChar (String):
+			Padding character/string.
+
+	Returns:
+		String:
+			Padded string.
+
+	Complexity:
+		Time: O(n)
+		Space: O(n)
+	"""
+
+	return padStart( value, totalLength, padChar )
+
+public function padRight( String value, I64 totalLength, String padChar ) -> String:
+
+	"""
+	Pad a string on the right to a target length.
+
+	Parameters:
+		value (String):
+			Input string.
+		totalLength (I64):
+			Desired minimum length.
+		padChar (String):
+			Padding character/string.
+
+	Returns:
+		String:
+			Padded string.
+
+	Complexity:
+		Time: O(n)
+		Space: O(n)
+	"""
+
+	return padEnd( value, totalLength, padChar )
+
+public function join( ArrayList<String> parts, String delimiter ) -> String:
+
+	"""
+	Join string parts with a delimiter.
+
+	Parameters:
+		parts (ArrayList<String>):
+			Parts to join.
+		delimiter (String):
+			Delimiter inserted between parts.
+
+	Returns:
+		String:
+			Joined string.
+
+	Complexity:
+		Time: O(n)
+		Space: O(n)
+	"""
+
+	StringBuilder builder = new StringBuilder()
+	I64 index = 0
+	while index < parts.size():
+		if index > 0:
+			builder.append( delimiter )
+		builder.append( parts.get( index ) )
+		index = index + 1
+	return builder.toString()
+
+export {
+	contains,
+	endsWith,
+	indexOf,
+	isBlank,
+	isEmpty,
+	join,
+	padLeft,
+	padRight,
+	repeat,
+	replace,
+	split,
+	startsWith,
+	trim,
+	trimEnd,
+	trimStart
+}

@@ -20,6 +20,7 @@
 #ifndef _URANITE_SEMANTIC_TYPE_HPP_
 #define _URANITE_SEMANTIC_TYPE_HPP_
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -258,37 +259,28 @@ namespace uranite::semantic {
 	using FloatTypeSharedPointer = std::shared_ptr<FloatType>;
 	
 	/**
-	 * @brief Represents an array type with a fixed or dynamic size.
+	 * @brief Represents a dynamic array type.
 	 */
 	struct ArrayType : Type {
 		
 		/** @brief The type of the elements contained in the array. */
 		TypeSharedPointer elementType;
 		
-		/** @brief The static size of the array; -1 indicates the array is dynamic. */
-		int64_t size;
-		
 		/**
-		 * @brief Constructs an ArrayType with an element type and size.
+		 * @brief Constructs an ArrayType with an element type.
 		 * @param element The type of the individual elements.
-		 * @param size The total number of elements, or -1 for dynamic arrays.
 		 */
 		ArrayType(
-			TypeSharedPointer element,
-			int64_t size
+			TypeSharedPointer element
 		) : Type( Type::Kind::Array, "" ),
-			elementType( std::move( element ) ),
-			size( size ) {
+			elementType( std::move( element ) ) {
 		}
 		
 		/**
 		 * @brief Returns a string representation of the array type.
-		 * @return A string formatted as "[Type; Size]" or "[Type]".
+		 * @return A string formatted as "[Type]".
 		 */
 		std::string toString() const override {
-			if( this->size >= 0 ) {
-				return fmt::format( "[ {}; {} ]", this->elementType->toString(), this->size );
-			}
 			return fmt::format( "[ {} ]", this->elementType->toString() );
 		}
 	
@@ -335,6 +327,9 @@ namespace uranite::semantic {
 		
 		/** @brief List of exception types that this function might raise. */
 		std::vector<TypeSharedPointer> exceptionTypes;
+		
+		/** @brief Flag indicating if the function uses the raw C ABI (`extern function(...)`). */
+		bool isExtern = false;
 		
 		/** @brief Flag indicating if the function accepts a variable number of arguments (extern ... only). */
 		bool isVariadic = false;
@@ -407,7 +402,52 @@ namespace uranite::semantic {
 				}
 				result+= "...";
 			}
-			return fmt::format( "function( {} ) -> {}", result, this->returnType->toString() );
+			return fmt::format( "{}function( {} ) -> {}", this->isExtern ? "extern " : "", result, this->returnType->toString() );
+		}
+		
+		/**
+		 * @brief Compares this function signature with another type.
+		 *
+		 * Function types carry no qualified identity, so the inherited
+		 * comparison would treat every signature as identical. This override
+		 * compares parameter types, variadic/keyword flags, and the return
+		 * type element by element.
+		 *
+		 * @param other The type to compare against.
+		 * @return True when both are functions with identical signatures,
+		 *         false otherwise.
+		 */
+		bool equals( const std::shared_ptr<Type>& other ) const override {
+			if( other == nullptr || other->kind != Type::Kind::Function ) {
+				return false;
+			}
+			const FunctionType& otherFunction = static_cast<const FunctionType&>( *other );
+			if( this->isExtern != otherFunction.isExtern ||
+				this->isVariadic != otherFunction.isVariadic ||
+				this->variadicParameterIndex != otherFunction.variadicParameterIndex ||
+				this->keywordParameterIndex != otherFunction.keywordParameterIndex ) {
+				return false;
+			}
+			if( this->parameterTypes.size() != otherFunction.parameterTypes.size() ) {
+				return false;
+			}
+			for( size_t parameterIndex = 0; parameterIndex < this->parameterTypes.size(); parameterIndex++ ) {
+				const TypeSharedPointer& thisParameter = this->parameterTypes[parameterIndex];
+				const TypeSharedPointer& otherParameter = otherFunction.parameterTypes[parameterIndex];
+				if( thisParameter == nullptr || otherParameter == nullptr ) {
+					if( thisParameter != otherParameter ) {
+						return false;
+					}
+					continue;
+				}
+				if( thisParameter->equals( otherParameter ) == false ) {
+					return false;
+				}
+			}
+			if( this->returnType == nullptr || otherFunction.returnType == nullptr ) {
+				return this->returnType == otherFunction.returnType;
+			}
+			return this->returnType->equals( otherFunction.returnType );
 		}
 	
 	};
@@ -472,6 +512,25 @@ namespace uranite::semantic {
 		std::string toString() const override {
 			return ( this->isMutable ? "*mut " : "*" ) + this->inner->toString();
 		}
+		
+		/**
+		 * @brief Compares pointer identity by pointee type and mutability.
+		 * @param other The other type reference to compare against.
+		 * @return True when both are pointers with the same pointee type and mutability.
+		 */
+		bool equals( const std::shared_ptr<Type>& other ) const override {
+			if( other == nullptr || other->kind != Type::Kind::Pointer ) {
+				return false;
+			}
+			std::shared_ptr<PointerType> otherPointer = std::static_pointer_cast<PointerType>( other );
+			if( this->isMutable != otherPointer->isMutable ) {
+				return false;
+			}
+			if( this->inner == nullptr || otherPointer->inner == nullptr ) {
+				return this->inner == otherPointer->inner;
+			}
+			return this->inner->equals( otherPointer->inner );
+		}
 	
 	};
 	
@@ -507,6 +566,25 @@ namespace uranite::semantic {
 		 */
 		std::string toString() const override {
 			return ( isMutable ? "&mut " : "&" ) + inner->toString();
+		}
+		
+		/**
+		 * @brief Compares reference identity by referenced type and mutability.
+		 * @param other The other type reference to compare against.
+		 * @return True when both are references with the same inner type and mutability.
+		 */
+		bool equals( const std::shared_ptr<Type>& other ) const override {
+			if( other == nullptr || other->kind != Type::Kind::Reference ) {
+				return false;
+			}
+			std::shared_ptr<ReferenceType> otherReference = std::static_pointer_cast<ReferenceType>( other );
+			if( this->isMutable != otherReference->isMutable ) {
+				return false;
+			}
+			if( this->inner == nullptr || otherReference->inner == nullptr ) {
+				return this->inner == otherReference->inner;
+			}
+			return this->inner->equals( otherReference->inner );
 		}
 	
 	};
@@ -554,6 +632,9 @@ namespace uranite::semantic {
 		
 		/** @brief Flag indicating if the method cannot be overridden further. */
 		bool isFinal = false;
+		
+		/** @brief Flag indicating if this method is backed by a compiler intrinsic. */
+		bool isNative = false;
 		
 		/** @brief Flag indicating if this method is an override of a base class method. */
 		bool isOverride;
@@ -768,7 +849,7 @@ namespace uranite::semantic {
 		/** 
 		 * @brief The unique integer value used to distinguish this variant at runtime.
 		 */
-		int discriminant = 0;
+		int64_t discriminant = 0;
 		
 		/** 
 		 * @brief The list of member functions or methods defined specifically for this variant.
@@ -1116,6 +1197,46 @@ namespace uranite::semantic {
 			this->name = fmt::format( "Callable<{},<{}>>", this->returnType->toString(), parameters );
 		}
 		
+		/**
+		 * @brief Compares this callable signature with another type.
+		 *
+		 * Callables are structural rather than nominal: every CallableType
+		 * shares the base qualified name "Callable", so the inherited
+		 * qualified-name comparison would treat incompatible signatures as
+		 * identical. This override compares parameter and return types
+		 * element by element instead.
+		 *
+		 * @param other The type to compare against.
+		 * @return True when both are callables with identical parameter and
+		 *         return types, false otherwise.
+		 */
+		bool equals( const std::shared_ptr<Type>& other ) const override {
+			if( other == nullptr || other->kind != Type::Kind::Callable ) {
+				return false;
+			}
+			const CallableType& otherCallable = static_cast<const CallableType&>( *other );
+			if( this->parameterTypes.size() != otherCallable.parameterTypes.size() ) {
+				return false;
+			}
+			for( size_t parameterIndex = 0; parameterIndex < this->parameterTypes.size(); parameterIndex++ ) {
+				const TypeSharedPointer& thisParameter = this->parameterTypes[parameterIndex];
+				const TypeSharedPointer& otherParameter = otherCallable.parameterTypes[parameterIndex];
+				if( thisParameter == nullptr || otherParameter == nullptr ) {
+					if( thisParameter != otherParameter ) {
+						return false;
+					}
+					continue;
+				}
+				if( thisParameter->equals( otherParameter ) == false ) {
+					return false;
+				}
+			}
+			if( this->returnType == nullptr || otherCallable.returnType == nullptr ) {
+				return this->returnType == otherCallable.returnType;
+			}
+			return this->returnType->equals( otherCallable.returnType );
+		}
+		
 	};
 	
 	using CallableTypeSharedPointer = std::shared_ptr<CallableType>;
@@ -1424,7 +1545,7 @@ namespace uranite::semantic {
 			 * @param size The static size of the array (default is -1 for dynamic).
 			 * @return A TypeSharedPointererence representing the array.
 			 */
-			TypeSharedPointer makeArray( TypeSharedPointer element, int64_t size = -1 );
+			TypeSharedPointer makeArray( TypeSharedPointer element );
 			
 			/**
 			 * @brief Creates a callable type for high-level function references.

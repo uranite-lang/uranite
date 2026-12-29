@@ -1,11 +1,12 @@
+
 # 
 # @author hxAri (hxari)
 # @create 2025-02-24 15:15
-# @update 2026-08-04 02:15
+# @update 2026-12-04 00:21
 # @github https://github.com/uranite-lang/uranite/blob/prod/examples/testing.urn
 # 
 # Uranite Copyright (c) 2025 - hxAri <hxari@proton.me>
-# Uranite Licence under GNU General Public Licence v3
+# Uranite License under GNU General Public License v3
 # 
 # I'Am pusing!
 # 
@@ -20,25 +21,7 @@
 
 package uranite.examples.testing
 
-from uranite.collection import ArrayList, Generator, HashMap, HashSet, Pair, Tuple
-from uranite.errors import Error, Throwable
-from uranite.functions.builtin import enumerate
-from uranite.io import getpass, input, puts, putserr
-from uranite.iterators import Iterable
-from uranite.testing import {
-	assertBetween,
-    assertEqualF64,
-    assertEqualI64,
-    assertEqualStr,
-    assertFalse,
-    assertGreaterOrEqual,
-    assertGreaterThan,
-    assertLessOrEqual,
-    assertLessThan,
-    assertNotEqualI64,
-    assertNotEqualStr,
-    assertTrue,
-}
+from uranite.collection import ArrayList
+from uranite.io import puts
 
-public function main() -> Void:
-	puts( "Hello World!" )
+public function main( I64 argc, ArrayList<String> argv ) -> Void;

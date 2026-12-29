@@ -56,9 +56,24 @@ TEST_F( SemanticTypeTest, PrimitiveLookup ) {
 
 TEST_F( SemanticTypeTest, TypeArray ) {
 	uranite::semantic::TypeSharedPointer i32( this->registry->getInteger32() );
-	uranite::semantic::TypeSharedPointer array( this->registry->makeArray( i32, 10 ) );
+	uranite::semantic::TypeSharedPointer array( this->registry->makeArray( i32 ) );
 	EXPECT_NE( array, nullptr );
 	EXPECT_EQ( array->kind, uranite::semantic::Type::Kind::Array );
+}
+
+TEST_F( SemanticTypeTest, FunctionTypeEqualsDistinguishesExternAndSignature ) {
+	uranite::semantic::TypeSharedPointer voidType( this->registry->getVoid() );
+	uranite::semantic::TypeSharedPointer i32( this->registry->getInteger32() );
+	uranite::semantic::TypeSharedPointer f64( this->registry->getFloat64() );
+	uranite::semantic::TypeSharedPointer plainFunction( this->registry->makeFunction( { i32 }, voidType ) );
+	uranite::semantic::TypeSharedPointer externFunction( this->registry->makeFunction( { i32 }, voidType ) );
+	std::static_pointer_cast<uranite::semantic::FunctionType>( externFunction )->isExtern = true;
+	uranite::semantic::TypeSharedPointer differentParameter( this->registry->makeFunction( { f64 }, voidType ) );
+	uranite::semantic::TypeSharedPointer differentReturn( this->registry->makeFunction( { i32 }, i32 ) );
+	EXPECT_TRUE( plainFunction->equals( plainFunction ) );
+	EXPECT_FALSE( plainFunction->equals( externFunction ) );
+	EXPECT_FALSE( plainFunction->equals( differentParameter ) );
+	EXPECT_FALSE( plainFunction->equals( differentReturn ) );
 }
 
 TEST_F( SemanticTypeTest, TypeAssignability ) {
@@ -75,4 +90,26 @@ TEST_F( SemanticTypeTest, TypeTuple ) {
 	uranite::semantic::TypeSharedPointer tuple( this->registry->makeTuple( { i32, this->registry->getFloat64(), this->registry->getBool()} ) );
 	EXPECT_NE( tuple, nullptr );
 	EXPECT_EQ( tuple->kind, uranite::semantic::Type::Kind::Tuple );
+}
+
+TEST_F( SemanticTypeTest, FunctionTypeEqualsDistinguishesSignatures ) {
+	uranite::semantic::FunctionTypeSharedPointer first = std::dynamic_pointer_cast<uranite::semantic::FunctionType>(
+		this->registry->makeFunction( { this->registry->getInteger64() }, this->registry->getVoid() )
+	);
+	uranite::semantic::FunctionTypeSharedPointer same = std::dynamic_pointer_cast<uranite::semantic::FunctionType>(
+		this->registry->makeFunction( { this->registry->getInteger64() }, this->registry->getVoid() )
+	);
+	uranite::semantic::FunctionTypeSharedPointer differentParameter = std::dynamic_pointer_cast<uranite::semantic::FunctionType>(
+		this->registry->makeFunction( { this->registry->getString() }, this->registry->getVoid() )
+	);
+	uranite::semantic::FunctionTypeSharedPointer differentReturn = std::dynamic_pointer_cast<uranite::semantic::FunctionType>(
+		this->registry->makeFunction( { this->registry->getInteger64() }, this->registry->getInteger32() )
+	);
+	ASSERT_NE( first, nullptr );
+	ASSERT_NE( same, nullptr );
+	ASSERT_NE( differentParameter, nullptr );
+	ASSERT_NE( differentReturn, nullptr );
+	EXPECT_TRUE( first->equals( same ) );
+	EXPECT_FALSE( first->equals( differentParameter ) );
+	EXPECT_FALSE( first->equals( differentReturn ) );
 }
